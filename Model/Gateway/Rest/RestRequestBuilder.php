@@ -30,8 +30,8 @@ use Taxcloud\Magento2\Model\RetailDeliveryFee\FeeService;
  * Constructs v3 REST payloads (carts, orders, refunds, verify-address).
  *
  * Composes the transport-neutral parts of {@see RequestBuilder} — origin
- * config assembly, region resolution, credit-memo return-item logic including
- * the RefundDistributor — and reshapes their v1-keyed output into v3 JSON
+ * config assembly, region resolution, credit-memo return-item logic — and
+ * reshapes their v1-keyed output into v3 JSON
  * shapes. Payloads never carry credentials: v3 authentication lives in
  * transport headers.
  *
@@ -159,14 +159,24 @@ class RestRequestBuilder
      * order requires both, and filing one with a fabricated address would be
      * worse than failing loudly.
      *
+     * The gateway passes the destination it resolved for the order (the one
+     * the checkout lookup was priced at, or the order's address verified);
+     * without one, the destination is built from the order here.
+     *
      * @param \Magento\Sales\Model\Order $order
      * @param string|null $orderIdOverride Override order id (exempt re-create); defaults to the increment id
      * @param bool $exempt Mark the order fully exempt (tax-only-refund re-create)
      * @param string|null $completedAt Triggering document's created_at (UTC); null means now
+     * @param array|null $destination v1-shaped destination resolved by the caller
      * @return array|null
      */
-    public function buildOrderPayload($order, $orderIdOverride = null, $exempt = false, $completedAt = null)
-    {
+    public function buildOrderPayload(
+        $order,
+        $orderIdOverride = null,
+        $exempt = false,
+        $completedAt = null,
+        ?array $destination = null
+    ) {
         $store = $order->getStoreId();
 
         $origin = $this->requestBuilder->buildOrigin($store);
@@ -174,7 +184,7 @@ class RestRequestBuilder
             $this->logger->error('Invalid origin address configuration - cannot build v3 order');
             return null;
         }
-        $destination = $this->requestBuilder->buildDestinationFromOrder(
+        $destination = $destination ?? $this->requestBuilder->buildDestinationFromOrder(
             $order,
             $this->config->isCanadaTaxEnabled($store)
         );

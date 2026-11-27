@@ -4,7 +4,7 @@ All notable changes to the TaxCloud Magento 2 extension are documented here.
 
 ## 1.6.3
 
-A bugfix release. Run `bin/magento setup:upgrade` after updating, and in production mode `bin/magento setup:di:compile` as well. There is no database change.
+A bugfix release. Run `bin/magento setup:upgrade` after updating, and in production mode `bin/magento setup:di:compile` as well. `setup:upgrade` adds one column to the orders table.
 
 ### Fixed
 
@@ -31,12 +31,23 @@ A bugfix release. Run `bin/magento setup:upgrade` after updating, and in product
 
   Cached address verifications from before this release are not reused: each address is verified once more after updating. No cache needs flushing.
 
+- **TaxCloud could report a different tax for an order than the tax Magento charged.**
+  - On **V1 SOAP**, reporting an order names only its cart, and TaxCloud reports the last calculation it received for that cart. Checkout calculates one cart many times and reuses a cached answer for a repeat, so the last calculation TaxCloud received could be one the order was no longer charged.
+  - In the field this was a cart-page estimate at the five-digit ZIP, sent when the shopper picked a shipping method, after the full address had been calculated at its verified ZIP+4. The order was charged the ZIP+4 tax and TaxCloud reported the ZIP tax: $6.75 charged and $3.58 reported on one order. An address that failed verification could do the same.
+  - A cached answer is now used only while it is the last calculation TaxCloud received for the cart. Otherwise the cart is calculated again, so what TaxCloud reports is what the customer paid. This costs at most one extra calculation, only when a cart goes back to an address it was already calculated for. If that calculation fails, the cached answer is still charged and the log says so.
+  - On **V3 REST**, the order was reported with the address as the customer typed it, while its tax had been calculated for the verified address. A five-digit ZIP that crosses a city or district boundary could be reported somewhere other than where it was taxed.
+  - The order now keeps the address its tax was calculated for, verification included, and is reported with it. This applies to V3 capture and to re-filing an order as exempt after a tax-only refund on both APIs. An order without that record has its address verified when it is reported.
+
+  Orders already reported are not corrected by updating.
+
 ### Changed
 
 - **The adjustment distributor is removed.** `Taxcloud\Magento2\Model\RefundDistributor` is deleted and `Taxcloud\Magento2\Model\Gateway\RequestBuilder`'s constructor no longer takes it. Stores in production mode must run `bin/magento setup:di:compile` after updating; custom code constructing `RequestBuilder` directly needs the argument removed.
 
 - **`ResultCache::getAddress()` and `saveAddress()` are replaced** by `getVerification()`, `saveVerification()` and `saveVerificationFailure()`, and **`CacheKeyBuilder::forAddress()`** by `forVerification()`. Only custom code that calls these methods directly needs updating.
 - **The `taxcloud_verify_address_before` and `taxcloud_rest_verify_address_before` observers no longer affect which cached answer is used.** An answer is remembered under the address as the extension built it, so an observer that changes the request no longer causes every verification to miss the cache.
+- **New `sales_order.taxcloud_tax_destination` column** holding the address an order's tax was calculated for. Added by `bin/magento setup:upgrade`.
+- **`RestRequestBuilder::buildOrderPayload()` takes an optional fifth argument**, the destination to report. Existing callers are unaffected.
 
 ### Tests
 
@@ -47,6 +58,9 @@ A bugfix release. Run `bin/magento setup:upgrade` after updating, and in product
 - Unit tests for the remembered answers: successes, definitive and passing failures, the one-hour cap, Cache Lifetime 0, per-store keys, case and spacing, and the in-memory limit.
 - Unit tests on both V1 SOAP and V3 REST that a failed address is sent once, is not retried, and that each kind of failure is classified correctly.
 - An integration test that prices one cart three times with an address TaxCloud cannot verify, on V1 SOAP and V3 REST, checking one verification call and that every lookup carries the address as entered.
+
+- Unit tests for using a cached answer only while it is the cart's last calculation, keeping the cached answer when the new calculation fails, recording the calculated address on the cart and the order, and reporting an order at that address or its verified address, on V1 SOAP and V3 REST.
+- An integration test that runs the checkout sequence behind the field case on V1 SOAP (full address, cart-page estimate, full address again from the cache, order placed) and checks that the calculation TaxCloud reports is the one charged; and one that places a V3 REST order and checks it is reported at the address its cart was calculated for.
 
 ## 1.6.2
 

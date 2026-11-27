@@ -19,6 +19,7 @@ namespace Taxcloud\Magento2\Model\Gateway\Rest;
 
 use Taxcloud\Magento2\Api\GatewayInterface;
 use Taxcloud\Magento2\Model\Address\EstimateAddress;
+use Taxcloud\Magento2\Model\Address\TaxDestination;
 use Taxcloud\Magento2\Model\Api;
 use Taxcloud\Magento2\Model\Cache\ResultCache;
 use Taxcloud\Magento2\Model\Config\Source\ApiType;
@@ -206,6 +207,8 @@ class RestGateway implements GatewayInterface
             $this->tclogger->info('No address, returning 0');
             return $result;
         }
+        // Forget the previous pricing's destination until this one is known.
+        TaxDestination::record($quote, null);
         $countryId = $address->getCountryId();
         $isCanada = $countryId === RequestBuilder::COUNTRY_CANADA;
         $postalCode = '';
@@ -306,6 +309,10 @@ class RestGateway implements GatewayInterface
             'shippingAssignment' => $shippingAssignment,
         ]);
 
+        // The order is filed against the destination this pricing used.
+        $sentDestination = $payload['items'][0]['destination'] ?? null;
+        TaxDestination::record($quote, is_array($sentDestination) ? TaxDestination::fromV3($sentDestination) : null);
+
         // check cache (use post-observer payload so cache key matches what we send to TaxCloud)
         $cacheResult = $this->resultCache->getLookup($payload, $indexedItems, $storeId);
         if ($cacheResult) {
@@ -387,12 +394,63 @@ class RestGateway implements GatewayInterface
 
         $this->tclogger->info('Calling authorizeCapture (v3 REST) for order ' . $order->getIncrementId());
 
-        $payload = $this->restRequestBuilder->buildOrderPayload($order, null, false, $completedAt);
+        $payload = $this->restRequestBuilder->buildOrderPayload(
+            $order,
+            null,
+            false,
+            $completedAt,
+            $this->orderDestination($order)
+        );
         if ($payload === null) {
             return false;
         }
 
         return $this->submitOrder($payload, $order, 'authorizeCapture');
+    }
+
+    /**
+     * The destination an order is filed against.
+     *
+     * The destination its checkout lookup was priced at when the order
+     * carries it. Otherwise (an order placed before that was recorded, or
+     * priced outside the request that placed it) the order's own address,
+     * verified the way the lookup's was when Verify Address is on, so the
+     * filed destination still matches what TaxCloud priced. Verification
+     * answers are cached, so an address verified at checkout is normally
+     * answered without a call; any failure keeps the address as entered.
+     *
+     * @param \Magento\Sales\Model\Order $order
+     * @return array|null v1-shaped destination, or null when none can be built
+     */
+    private function orderDestination($order)
+    {
+        $storeId = $order->getStoreId();
+        $allowCanada = $this->config->isCanadaTaxEnabled($storeId);
+        $destination = $this->requestBuilder->buildDestinationFromOrder($order, $allowCanada);
+        if ($destination === null || $this->requestBuilder->hasTaxedDestination($order, $allowCanada)) {
+            return $destination;
+        }
+
+        if (!$this->config->isVerifyAddressEnabled($storeId)
+            || EstimateAddress::isEstimate($destination)
+            || ($destination['Country'] ?? RequestBuilder::COUNTRY_US) !== RequestBuilder::COUNTRY_US
+        ) {
+            return $destination;
+        }
+
+        $this->tclogger->info(
+            'Order ' . $order->getIncrementId() . ' has no recorded tax destination; verifying its address'
+        );
+        try {
+            $verified = $this->verifyAddress($destination, $storeId);
+        } catch (Throwable $e) {
+            $this->tclogger->warning('verifyAddress threw exception, using the order address as entered');
+            return $destination;
+        }
+
+        return is_array($verified) && $verified !== []
+            ? TaxDestination::mergeVerified($destination, $verified)
+            : $destination;
     }
 
     /**
@@ -437,7 +495,9 @@ class RestGateway implements GatewayInterface
             $exemptPayload = $this->restRequestBuilder->buildOrderPayload(
                 $order,
                 $order->getIncrementId() . '-exempt',
-                true
+                true,
+                null,
+                $this->orderDestination($order)
             );
             if ($exemptPayload === null
                 || !$this->submitOrder($exemptPayload, $order, 'returnOrder exempt re-create')) {

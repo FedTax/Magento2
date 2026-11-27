@@ -95,7 +95,10 @@ code, or a failed lookup.
 whether it was sourced to its shipping or its billing address. A download-only
 order shows the billing address, which is expected — see [Digital and
 downloadable products](checkout.md#digital-and-downloadable-products). A
-physical order showing the billing address is not.
+physical order showing the billing address is not. The line ends with `as taxed
+at checkout` when the order was reported with the exact address its tax was
+calculated for, verification included. An order without that record shows `has
+no recorded tax destination; verifying its address` first.
 
 **Why was this customer not exempt?** Certificate resolution is logged — which
 identity was used, which certificates came back, whether one covered the
@@ -111,7 +114,11 @@ charged no tax rather than Magento's own rates.
 usually in runs when there is a problem.
 
 **Is this figure cached?** Basic logging records cache hits, so you can tell a
-stale answer from a fresh one.
+stale answer from a fresh one. On V1 SOAP, `Cached answer is not the latest
+lookup TaxCloud holds for this cart` means the cart had been calculated for
+another address since, so it was calculated again to keep what TaxCloud reports
+the same as what the customer pays. If that calculation fails, a warning says
+the cached answer was used anyway.
 
 ## Sending a log to support
 

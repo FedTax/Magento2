@@ -54,9 +54,16 @@ reverse, without asking TaxCloud again.
 
 The order is reported against the address it was taxed against: its shipping
 address, or its billing address for a download-only order that ships nothing
-(see [At checkout](checkout.md#digital-and-downloadable-products)). The address
-used is written to [the log](logs.md) alongside the capture, so you can confirm
-both when an order was reported and where it was reported to.
+(see [At checkout](checkout.md#digital-and-downloadable-products)).
+
+With [Verify Address](settings.md#verify-address) on, that is the address as
+TaxCloud verified it at checkout, ZIP+4 included, which the order keeps when it
+is placed. An order that carries no verified address is verified when it is
+reported, so it is still reported where it was taxed.
+
+The tax reported is the tax the customer was charged. The address used is
+written to [the log](logs.md) alongside the capture, so you can confirm both
+when an order was reported and where it was reported to.
 
 ## When capture does not happen
 

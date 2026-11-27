@@ -33,6 +33,11 @@ class CacheKeyBuilder
     public const PREFIX_RATES = 'taxcloud_rates_';
 
     /**
+     * Prefix for the record of a cart's latest live V1 Lookup.
+     */
+    public const PREFIX_CART_LOOKUP = 'taxcloud_cart_lookup_';
+
+    /**
      * Prefix for cached address verification outcomes.
      */
     public const PREFIX_ADDRESS = 'taxcloud_address_';
@@ -56,6 +61,26 @@ class CacheKeyBuilder
     public function forLookup(array $params)
     {
         return self::PREFIX_RATES . hash('sha256', json_encode($params));
+    }
+
+    /**
+     * Cache key for the record of which Lookup TaxCloud last received for a
+     * cart.
+     *
+     * A V1 capture names only the cart, and TaxCloud files the latest Lookup
+     * it received for it; this key holds that Lookup's own cache key so a
+     * cached answer can be told apart from the one TaxCloud would file. Per
+     * TaxCloud account, since a cart's Lookups live in the account they were
+     * sent under; hashed so the account identifier never appears in cache
+     * storage keys.
+     *
+     * @param string $account TaxCloud API login ID
+     * @param string $cartId  Cart ID sent with the Lookup
+     * @return string
+     */
+    public function forCartLookup(string $account, string $cartId)
+    {
+        return self::PREFIX_CART_LOOKUP . hash('sha256', $account . "\n" . $cartId);
     }
 
     /**

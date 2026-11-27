@@ -23,6 +23,7 @@ use Magento\Store\Model\ScopeInterface;
 use Psr\Log\LoggerInterface;
 use Psr\Log\NullLogger;
 use Taxcloud\Magento2\Model\Address\TaxAddressResolver;
+use Taxcloud\Magento2\Model\Address\TaxDestination;
 use Taxcloud\Magento2\Model\CompositeItemResolver;
 use Taxcloud\Magento2\Model\ItemIdResolver;
 use Taxcloud\Magento2\Model\Config\TaxcloudConfig;
@@ -628,12 +629,25 @@ class RequestBuilder
      * transport files Canadian orders, and only for a store with Canadian tax
      * in effect. The SOAP gateway never passes $allowCanada.
      *
+     * When the order carries the destination its checkout lookup was priced
+     * at (see {@see TaxDestination}), that destination is returned instead of
+     * one rebuilt from the order's address: it is the address after address
+     * verification, which is what TaxCloud priced, so the order is filed
+     * where it was taxed. {@see hasTaxedDestination()} tells the caller which
+     * one it got.
+     *
      * @param \Magento\Sales\Model\Order $order
      * @param bool $allowCanada Whether a Canadian address is a usable destination
      * @return array|null
      */
     public function buildDestinationFromOrder($order, bool $allowCanada = false)
     {
+        $taxed = $this->taxedDestination($order, $allowCanada);
+        if ($taxed !== null) {
+            $this->logResolvedDestination($order, ', as taxed at checkout');
+            return $taxed;
+        }
+
         $address = $this->addressResolver->forOrder($order);
         if (!$address || !$address->getPostcode()) {
             $this->logUnresolvedDestination($order);
@@ -676,6 +690,37 @@ class RequestBuilder
     }
 
     /**
+     * Whether the order carries a usable record of the destination its
+     * checkout lookup was priced at.
+     *
+     * @param \Magento\Sales\Model\Order $order
+     * @param bool $allowCanada Whether a Canadian destination is usable
+     * @return bool
+     */
+    public function hasTaxedDestination($order, bool $allowCanada = false): bool
+    {
+        return $this->taxedDestination($order, $allowCanada) !== null;
+    }
+
+    /**
+     * @param \Magento\Sales\Model\Order $order
+     * @param bool $allowCanada
+     * @return array|null
+     */
+    private function taxedDestination($order, bool $allowCanada)
+    {
+        $taxed = TaxDestination::decode($order->getData(TaxDestination::FIELD));
+        if ($taxed === null) {
+            return null;
+        }
+        if (!$allowCanada && ($taxed['Country'] ?? self::COUNTRY_US) === self::COUNTRY_CANADA) {
+            return null;
+        }
+
+        return $taxed;
+    }
+
+    /**
      * Record which of an order's addresses the destination came from.
      *
      * A digital order correctly sourced to a billing address and a physical
@@ -683,9 +728,10 @@ class RequestBuilder
      * tells the two apart when someone reads the log afterwards.
      *
      * @param \Magento\Sales\Model\Order $order
+     * @param string $suffix Appended to the line (e.g. that it is the taxed destination)
      * @return void
      */
-    private function logResolvedDestination($order)
+    private function logResolvedDestination($order, string $suffix = '')
     {
         // The same test the resolver made: it returns the shipping address
         // whenever there is one, so a truthy shipping address IS the source.
@@ -693,7 +739,7 @@ class RequestBuilder
 
         $this->logger->info(
             'Order ' . (string) $order->getIncrementId() . ' destination sourced to its '
-            . $type . ' address'
+            . $type . ' address' . $suffix
         );
     }
 

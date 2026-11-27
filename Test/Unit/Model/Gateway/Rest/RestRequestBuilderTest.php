@@ -795,4 +795,32 @@ class RestRequestBuilderTest extends TestCase
         $this->assertSame('2026-08-01T14:30:00Z', $payload['transactionDate']);
     }
 
+    /**
+     * The gateway hands over the destination the order was taxed at (the
+     * verified ZIP+4); the payload carries exactly that and does not rebuild
+     * one from the order's address.
+     */
+    public function testOrderPayloadUsesTheDestinationTheGatewayResolved()
+    {
+        $builder = $this->builder();
+        $this->requestBuilder->method('buildOrigin')->willReturn(self::V1_ORIGIN);
+        $this->requestBuilder->expects($this->never())->method('buildDestinationFromOrder');
+        $this->ticService->method('getProductTic')->willReturn('20010');
+        $taxed = self::V1_DESTINATION;
+        $taxed['Zip4'] = '1234';
+
+        $payload = $builder->buildOrderPayload(
+            $this->order([$this->orderItem('sku-1', 1.0, 10.0, 0.0, 0.8, 8.0)]),
+            null,
+            false,
+            null,
+            $taxed
+        );
+
+        $this->assertSame(
+            $taxed['Zip5'] . '-1234',
+            $payload['destination']['zip'],
+            'the order is filed at the ZIP+4 its lookup was priced at'
+        );
+    }
 }

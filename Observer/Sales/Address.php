@@ -20,6 +20,7 @@ namespace Taxcloud\Magento2\Observer\Sales;
 use \Magento\Framework\Event\ObserverInterface;
 use \Magento\Framework\Event\Observer;
 use Taxcloud\Magento2\Model\Address\EstimateAddress;
+use Taxcloud\Magento2\Model\Address\TaxDestination;
 use Taxcloud\Magento2\Model\Config\TaxcloudConfig;
 use Taxcloud\Magento2\Model\Logging\GatewayLogger;
 
@@ -125,9 +126,7 @@ class Address implements ObserverInterface
         }
 
         if ($result) {
-            $result['Address1'] = $result['Address1'] ?: ($params['destination']['Address1'] ?? '');
-            $result['Address2'] = $result['Address2'] ?: ($params['destination']['Address2'] ?? '');
-            $params['destination'] = $result;
+            $params['destination'] = TaxDestination::mergeVerified($params['destination'], $result);
             $obj->setParams($params);
         }
     }
@@ -173,8 +172,7 @@ class Address implements ObserverInterface
             }
 
             if ($result) {
-                $result['Address1'] = $result['Address1'] ?: ($destination['line1'] ?? '');
-                $result['Address2'] = $result['Address2'] ?: ($destination['line2'] ?? '');
+                $result = TaxDestination::mergeVerified($this->toV1Address($destination), $result);
                 $params['items'][$i]['destination'] = $this->toV3Address($result);
                 $changed = true;
             }

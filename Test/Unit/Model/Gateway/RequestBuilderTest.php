@@ -21,6 +21,7 @@ use PHPUnit\Framework\Attributes\DataProvider;
 use PHPUnit\Framework\TestCase;
 use Psr\Log\NullLogger;
 use Taxcloud\Magento2\Model\Address\EstimateAddress;
+use Taxcloud\Magento2\Model\Address\TaxDestination;
 use Taxcloud\Magento2\Model\Config\TaxcloudConfig;
 use Taxcloud\Magento2\Model\Gateway\RequestBuilder;
 use Taxcloud\Magento2\Model\ProductTicService;
@@ -1406,5 +1407,90 @@ class RequestBuilderTest extends TestCase
         $cartItems = $this->builder->buildCartItemsFromOrder($order);
 
         $this->assertSame([self::LONG_SKU_ID], array_column($cartItems, 'ItemID'));
+    }
+
+    // ─── The destination an order was taxed at ───────────────────────────────
+
+    /**
+     * An order whose shipping address is the ZIP5 as typed, carrying the
+     * verified ZIP+4 destination its checkout lookup was priced at.
+     */
+    private function orderTaxedAt(?string $taxedJson)
+    {
+        $address = $this->createMock(OrderAddress::class);
+        $address->method('getPostcode')->willReturn('98501');
+        $address->method('getCountryId')->willReturn('US');
+        $address->method('getStreet')->willReturn(['1 main st']);
+        $address->method('getCity')->willReturn('olympia');
+        $address->method('getRegionCode')->willReturn('WA');
+
+        $order = $this->createMock(Order::class);
+        $order->method('getIncrementId')->willReturn('100000077');
+        $order->method('getShippingAddress')->willReturn($address);
+        $order->method('getData')->willReturnCallback(
+            fn($key = '') => $key === TaxDestination::FIELD ? $taxedJson : null
+        );
+
+        return $order;
+    }
+
+    public function testAnOrderIsFiledWhereItsLookupTaxedIt()
+    {
+        $taxed = [
+            'Address1' => '1 MAIN ST', 'Address2' => '', 'City' => 'OLYMPIA', 'State' => 'WA',
+            'Zip5' => '98501', 'Zip4' => '1234',
+        ];
+        $order = $this->orderTaxedAt(TaxDestination::encode($taxed));
+
+        $this->assertSame($taxed, $this->builder->buildDestinationFromOrder($order));
+        $this->assertTrue($this->builder->hasTaxedDestination($order));
+    }
+
+    public function testWithoutARecordTheOrderAddressIsUsed()
+    {
+        $order = $this->orderTaxedAt(null);
+
+        $destination = $this->builder->buildDestinationFromOrder($order);
+
+        $this->assertSame('1 main st', $destination['Address1']);
+        $this->assertSame('98501', $destination['Zip5']);
+        $this->assertFalse($this->builder->hasTaxedDestination($order));
+    }
+
+    public function testAnUnreadableRecordFallsBackToTheOrderAddress()
+    {
+        $order = $this->orderTaxedAt('{not json');
+
+        $this->assertSame('1 main st', $this->builder->buildDestinationFromOrder($order)['Address1']);
+        $this->assertFalse($this->builder->hasTaxedDestination($order));
+    }
+
+    public function testACanadianRecordIsOnlyUsedWhereCanadaIsAllowed()
+    {
+        $order = $this->orderTaxedAt(TaxDestination::encode([
+            'Address1' => '1 Rue', 'City' => 'Montreal', 'State' => 'QC', 'Country' => 'CA', 'PostalCode' => 'H2X 1Y4',
+        ]));
+
+        $this->assertFalse($this->builder->hasTaxedDestination($order));
+        $this->assertTrue($this->builder->hasTaxedDestination($order, true));
+        $this->assertSame('H2X 1Y4', $this->builder->buildDestinationFromOrder($order, true)['PostalCode']);
+        $this->assertSame('98501', $this->builder->buildDestinationFromOrder($order)['Zip5']);
+    }
+
+    public function testTheLogSaysTheOrderIsFiledWhereItWasTaxed()
+    {
+        $order = $this->orderTaxedAt(TaxDestination::encode([
+            'Address1' => '1 MAIN ST', 'City' => 'OLYMPIA', 'State' => 'WA', 'Zip5' => '98501', 'Zip4' => '1234',
+        ]));
+        $logger = $this->createMock(\Psr\Log\LoggerInterface::class);
+        $logger->expects($this->once())
+            ->method('info')
+            ->with($this->logicalAnd(
+                $this->stringContains('100000077'),
+                $this->stringContains('shipping address'),
+                $this->stringContains('as taxed at checkout')
+            ));
+
+        $this->builderWithLogger($logger)->buildDestinationFromOrder($order);
     }
 }

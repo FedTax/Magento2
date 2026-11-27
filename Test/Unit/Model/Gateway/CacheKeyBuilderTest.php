@@ -135,4 +135,15 @@ class CacheKeyBuilderTest extends TestCase
             'the same certificate under two customers must not collide'
         );
     }
+
+    public function testForCartLookupIsScopedPerAccountAndCart()
+    {
+        $key = $this->builder->forCartLookup('acct-1', '42');
+
+        $this->assertStringStartsWith(CacheKeyBuilder::PREFIX_CART_LOOKUP, $key);
+        $this->assertStringNotContainsString('acct-1', $key, 'the account identifier is hashed');
+        $this->assertSame($key, $this->builder->forCartLookup('acct-1', '42'));
+        $this->assertNotSame($key, $this->builder->forCartLookup('acct-2', '42'));
+        $this->assertNotSame($key, $this->builder->forCartLookup('acct-1', '43'));
+    }
 }

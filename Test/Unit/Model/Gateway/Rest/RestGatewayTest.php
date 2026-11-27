@@ -16,6 +16,7 @@ use PHPUnit\Framework\Attributes\DataProvider;
 use PHPUnit\Framework\TestCase;
 use Psr\Log\LoggerInterface;
 use Taxcloud\Magento2\Model\Address\EstimateAddress;
+use Taxcloud\Magento2\Model\Address\TaxDestination;
 use Taxcloud\Magento2\Model\Api;
 use Taxcloud\Magento2\Model\Cache\ResultCache;
 use Taxcloud\Magento2\Model\Config\TaxcloudConfig;
@@ -1333,5 +1334,136 @@ class RestGatewayTest extends TestCase
                 }
             );
         }
+    }
+
+    // ─── The order is filed where its lookup taxed it ──────────────────────
+
+    /**
+     * A lookup records on the quote the destination it sent, after the
+     * before-event (address verification) changed it, cached or live.
+     */
+    public function testLookupRecordsTheVerifiedDestinationItSent()
+    {
+        $gateway = $this->gateway();
+        $this->stubLookupBuilders();
+        $verified = [
+            'line1' => '100 MAIN ST', 'city' => 'BRONX', 'state' => 'NY', 'zip' => '10451-1234', 'countryCode' => 'US',
+        ];
+        $this->beforeEventOverride = static function ($name, array $params) use ($verified) {
+            $params['items'][0]['destination'] = $verified;
+            return $params;
+        };
+        $this->resultCache->method('getLookup')->willReturn([Api::ITEM_TYPE_PRODUCT => [], Api::ITEM_TYPE_SHIPPING => 0]);
+
+        [$itemsByType, $assignment, $quote] = $this->lookupInputs();
+        $recorded = [];
+        $quote->method('setData')->willReturnCallback(function ($key, $value = null) use (&$recorded, $quote) {
+            if ($key === TaxDestination::FIELD) {
+                $recorded[] = $value;
+            }
+            return $quote;
+        });
+
+        $gateway->lookupTaxes($itemsByType, $assignment, $quote);
+
+        $this->assertSame(
+            [null, TaxDestination::fromV3($verified)],
+            $recorded,
+            'cleared first, then the destination the (cached) pricing used'
+        );
+    }
+
+    /**
+     * An order resolved by the gateway. $taxed is what the order carries;
+     * $fromOrder what its own address builds.
+     */
+    private function stubOrderDestination(?array $taxed, array $fromOrder): void
+    {
+        $this->requestBuilder->method('buildDestinationFromOrder')->willReturn($taxed ?? $fromOrder);
+        $this->requestBuilder->method('hasTaxedDestination')->willReturn($taxed !== null);
+    }
+
+    /**
+     * @return array|null The destination handed to buildOrderPayload()
+     */
+    private function captureOrderDestination(RestGateway $gateway): ?array
+    {
+        $destination = 'not called';
+        $this->restRequestBuilder->method('buildOrderPayload')->willReturnCallback(
+            function ($order, $id = null, $exempt = false, $completedAt = null, $dest = null) use (&$destination) {
+                $destination = $dest;
+                return self::ORDER_PAYLOAD;
+            }
+        );
+        $this->restClient->method('request')->willReturn(new RestResponse(201, ''));
+
+        $this->assertTrue($gateway->authorizeCapture($this->orderMock()));
+
+        return $destination;
+    }
+
+    public function testCaptureFilesTheOrderWhereItsLookupTaxedIt()
+    {
+        $gateway = $this->gateway();
+        $taxed = self::V1_DESTINATION + [];
+        $taxed['Zip4'] = '1234';
+        $this->stubOrderDestination($taxed, self::V1_DESTINATION);
+        $this->config->method('isVerifyAddressEnabled')->willReturn(true);
+        $this->resultCache->expects($this->never())->method('getVerification');
+
+        $this->assertSame($taxed, $this->captureOrderDestination($gateway));
+    }
+
+    public function testCaptureVerifiesTheOrderAddressWhenNoTaxedDestinationIsRecorded()
+    {
+        $gateway = $this->gateway();
+        $this->stubOrderDestination(null, self::V1_DESTINATION);
+        $this->config->method('isVerifyAddressEnabled')->willReturn(true);
+        $this->config->method('getRestConnectionId')->willReturn('conn-1');
+        // Verified at checkout, so answered from the verification cache.
+        $this->resultCache->method('getVerification')->willReturn([
+            'Address1' => '100 MAIN ST', 'Address2' => '', 'City' => 'BRONX',
+            'State' => 'NY', 'Zip5' => '10451', 'Zip4' => '1234',
+        ]);
+
+        $destination = $this->captureOrderDestination($gateway);
+
+        $this->assertSame('1234', $destination['Zip4']);
+        $this->assertSame('100 MAIN ST', $destination['Address1']);
+    }
+
+    public function testCaptureUsesTheOrderAddressAsEnteredWhenVerificationFails()
+    {
+        $gateway = $this->gateway();
+        $this->stubOrderDestination(null, self::V1_DESTINATION);
+        $this->config->method('isVerifyAddressEnabled')->willReturn(true);
+        $this->resultCache->method('getVerification')->willReturn(false);
+
+        $this->assertSame(self::V1_DESTINATION, $this->captureOrderDestination($gateway));
+    }
+
+    public function testCaptureDoesNotVerifyWhenVerifyAddressIsOff()
+    {
+        $gateway = $this->gateway();
+        $this->stubOrderDestination(null, self::V1_DESTINATION);
+        $this->config->method('isVerifyAddressEnabled')->willReturn(false);
+        $this->resultCache->expects($this->never())->method('getVerification');
+
+        $this->assertSame(self::V1_DESTINATION, $this->captureOrderDestination($gateway));
+    }
+
+    public function testCaptureNeverVerifiesACanadianAddress()
+    {
+        $gateway = $this->gateway();
+        $canadian = [
+            'Address1' => '1 Rue', 'Address2' => '', 'City' => 'Montreal', 'State' => 'QC',
+            'Zip5' => '', 'Zip4' => '', 'Country' => 'CA', 'PostalCode' => 'H2X 1Y4',
+        ];
+        $this->stubOrderDestination(null, $canadian);
+        $this->config->method('isVerifyAddressEnabled')->willReturn(true);
+        $this->config->method('isCanadaTaxEnabled')->willReturn(true);
+        $this->resultCache->expects($this->never())->method('getVerification');
+
+        $this->assertSame($canadian, $this->captureOrderDestination($gateway));
     }
 }

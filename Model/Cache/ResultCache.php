@@ -207,6 +207,74 @@ class ResultCache
     }
 
     /**
+     * Whether a V1 Lookup request is the latest one TaxCloud received for
+     * its cart.
+     *
+     * A V1 capture (AuthorizedWithCapture) names only the cart, and TaxCloud
+     * files the latest Lookup it received for that cart. A cached answer is
+     * only safe to apply when it IS that Lookup: if a different Lookup for the
+     * same cart went out live since (an estimate at the ZIP5, an unverified
+     * address), applying the cached answer would charge one tax and file
+     * another. The record is written by {@see markLatestLookup()} after every
+     * live Lookup.
+     *
+     * No record (never written, expired, cache flushed) counts as not the
+     * latest, so the next pricing goes live and writes one. Params without a
+     * cart ID cannot be compared and count as the latest.
+     *
+     * @param array $params V1 Lookup params (post-observer)
+     * @param int|string|\Magento\Store\Api\Data\StoreInterface|null $store
+     * @return bool
+     */
+    public function isLatestLookup(array $params, $store = null): bool
+    {
+        $markerKey = $this->cartLookupKey($params);
+        if ($markerKey === null) {
+            return true;
+        }
+
+        return $this->get($markerKey, $store) === $this->cacheKeyBuilder->forLookup($params);
+    }
+
+    /**
+     * Record a V1 Lookup that was just sent live as the latest one TaxCloud
+     * holds for its cart. Kept as long as the Lookup's own cached answer.
+     *
+     * @param array $params V1 Lookup params as sent
+     * @param int|string|\Magento\Store\Api\Data\StoreInterface|null $store
+     * @return void
+     */
+    public function markLatestLookup(array $params, $store = null)
+    {
+        $markerKey = $this->cartLookupKey($params);
+        if ($markerKey === null) {
+            return;
+        }
+
+        $this->save(
+            $markerKey,
+            $this->cacheKeyBuilder->forLookup($params),
+            ['taxcloud_rates'],
+            $store,
+            $this->getLookupLifetime($store)
+        );
+    }
+
+    /**
+     * @param array $params
+     * @return string|null
+     */
+    private function cartLookupKey(array $params)
+    {
+        $cartId = (string) ($params['cartID'] ?? '');
+        if ($cartId === '') {
+            return null;
+        }
+
+        return $this->cacheKeyBuilder->forCartLookup((string) ($params['apiLoginID'] ?? ''), $cartId);
+    }
+
+    /**
      * Cached outcome of an address verification.
      *
      * Successes and failures are both remembered, so an address TaxCloud

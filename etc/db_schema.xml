@@ -59,6 +59,14 @@
         <!-- The rule's name when it decided, kept so the reason survives the rule. -->
         <column xsi:type="varchar" name="taxcloud_outcome_rule_name" length="255" nullable="true"
                 comment="Name of the TaxCloud order processing rule that decided the outcome"/>
+        <!-- The destination the checkout lookup priced the cart at (JSON, v1
+             shape): the address after address verification, ZIP+4 included.
+             Capture and the exempt re-create file the order here, so it is
+             filed where it was taxed. NULL when the last pricing recorded none
+             (orders placed before it was recorded, estimates, TaxCloud off);
+             the order's own address is used then. -->
+        <column xsi:type="text" name="taxcloud_tax_destination" nullable="true"
+                comment="Destination the TaxCloud lookup priced this order at"/>
     </table>
 
     <!--

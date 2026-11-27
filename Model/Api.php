@@ -19,6 +19,7 @@ namespace Taxcloud\Magento2\Model;
 
 use Taxcloud\Magento2\Api\GatewayInterface;
 use Taxcloud\Magento2\Model\Address\EstimateAddress;
+use Taxcloud\Magento2\Model\Address\TaxDestination;
 use Taxcloud\Magento2\Model\Cache\ResultCache;
 use Taxcloud\Magento2\Model\Config\Source\ApiType;
 use Taxcloud\Magento2\Model\Config\TaxcloudConfig;
@@ -318,6 +319,8 @@ class Api implements GatewayInterface
             $this->tclogger->info('No address, returning 0');
             return $result;
         }
+        // Forget the previous pricing's destination until this one is known.
+        TaxDestination::record($quote, null);
         $destinationPostcode = $address->getPostcode();
         $parsedZip = PostalCodeParser::parse($destinationPostcode);
         
@@ -406,18 +409,31 @@ class Api implements GatewayInterface
             'shippingAssignment' => $shippingAssignment,
         ]);
 
+        // The order is filed against the destination this pricing used.
+        TaxDestination::record($quote, $params['destination'] ?? null);
+
         // check cache (use post-observer params so cache key matches what we send to TaxCloud)
         $cacheResult = $this->resultCache->getLookup($params, $indexedItems, $storeId);
+        $staleCacheResult = null;
         if ($cacheResult) {
-            $this->tclogger->info('Using Cache');
-            return $cacheResult;
+            // Capture files the latest Lookup TaxCloud received for this cart,
+            // so a cached answer is only applied while it is that Lookup.
+            if ($this->resultCache->isLatestLookup($params, $storeId)) {
+                $this->tclogger->info('Using Cache');
+                return $cacheResult;
+            }
+            $this->tclogger->info(
+                'Cached answer is not the latest lookup TaxCloud holds for this cart; '
+                . 'looking up again so the order is filed with the tax it is charged'
+            );
+            $staleCacheResult = $cacheResult;
         }
 
         $client = $this->getClient($storeId);
 
         if (!$client) {
             $this->tclogger->error('Error encountered during lookupTaxes: Cannot get SoapClient');
-            return $result;
+            return $staleCacheResult ?? $result;
         }
 
         // Call the TaxCloud web service
@@ -432,6 +448,10 @@ class Api implements GatewayInterface
         } catch (Throwable $e) {
             $this->tclogger->error('Error encountered during lookupTaxes: ' . $e->getMessage());
             $this->logSoapTrace($client, 'lookupTaxes', $storeId);
+
+            if ($staleCacheResult !== null) {
+                return $this->useStaleCacheResult($staleCacheResult);
+            }
 
             return $this->lookupFallback(
                 $itemsByType,
@@ -481,6 +501,7 @@ class Api implements GatewayInterface
                 . 's (capped at the store\'s next local midnight)'
             );
             $this->resultCache->saveLookup($params, $result, $indexedItems, $storeId);
+            $this->resultCache->markLatestLookup($params, $storeId);
 
             return $result;
         } else {
@@ -489,6 +510,10 @@ class Api implements GatewayInterface
                 . ($lookupResult['Messages']['ResponseMessage']['Message'] ?? 'non-OK response')
             );
             $this->tclogger->debug($this->toLogJson($lookupResult));
+
+            if ($staleCacheResult !== null) {
+                return $this->useStaleCacheResult($staleCacheResult);
+            }
 
             return $this->lookupFallback(
                 $itemsByType,
@@ -500,6 +525,25 @@ class Api implements GatewayInterface
                 'TaxCloud lookup returned error response, falling back to Magento tax rates'
             );
         }
+    }
+
+    /**
+     * A live Lookup sent because the cached answer was not the cart's latest
+     * failed: keep charging the cached TaxCloud answer rather than falling
+     * back to Magento's rates or no tax. TaxCloud may then file a different
+     * Lookup for this cart, which the warning makes visible.
+     *
+     * @param array $cached
+     * @return array
+     */
+    private function useStaleCacheResult(array $cached)
+    {
+        $this->tclogger->warning(
+            'TaxCloud lookup failed; using the cached answer for this cart, '
+            . 'which may not be the lookup TaxCloud files at capture'
+        );
+
+        return $cached;
     }
 
     /**
@@ -957,6 +1001,9 @@ class Api implements GatewayInterface
             $this->tclogger->warning('returnOrder: no valid shipping address for exempt lookup');
             return false;
         }
+        if (!$this->requestBuilder->hasTaxedDestination($order)) {
+            $destination = $this->verifyOrderDestination($order, $destination);
+        }
         $origin = $this->requestBuilder->buildOrigin($storeId);
         if ($origin === null) {
             return false;
@@ -975,6 +1022,43 @@ class Api implements GatewayInterface
         $result = isset($lookupResponse['LookupResult']) ? $lookupResponse['LookupResult'] : [];
         $responseType = isset($result['ResponseType']) ? $result['ResponseType'] : '';
         return $responseType === 'OK' || $responseType === 'Informational';
+    }
+
+    /**
+     * Verify an order's own address the way its checkout lookup was verified,
+     * for an order that carries no record of the destination it was taxed at
+     * (placed before that was recorded, or priced outside the request that
+     * placed it). Verification answers are cached, so an address verified at
+     * checkout is normally answered without a call. Any failure keeps the
+     * address as entered.
+     *
+     * @param \Magento\Sales\Model\Order $order
+     * @param array $destination v1-shaped destination from the order's address
+     * @return array
+     */
+    private function verifyOrderDestination($order, array $destination)
+    {
+        $storeId = $order->getStoreId();
+        if (!$this->config->isVerifyAddressEnabled($storeId)
+            || EstimateAddress::isEstimate($destination)
+            || ($destination['Country'] ?? RequestBuilder::COUNTRY_US) !== RequestBuilder::COUNTRY_US
+        ) {
+            return $destination;
+        }
+
+        $this->tclogger->info(
+            'Order ' . $order->getIncrementId() . ' has no recorded tax destination; verifying its address'
+        );
+        try {
+            $verified = $this->verifyAddress($destination, $storeId);
+        } catch (Throwable $e) {
+            $this->tclogger->warning('verifyAddress threw exception, using the order address as entered');
+            return $destination;
+        }
+
+        return is_array($verified) && $verified !== []
+            ? TaxDestination::mergeVerified($destination, $verified)
+            : $destination;
     }
 
     /**

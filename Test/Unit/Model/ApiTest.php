@@ -21,6 +21,7 @@ use PHPUnit\Framework\TestCase;
 use PHPUnit\Framework\Attributes\AllowMockObjectsWithoutExpectations;
 use PHPUnit\Framework\Attributes\DataProvider;
 use Taxcloud\Magento2\Model\Address\EstimateAddress;
+use Taxcloud\Magento2\Model\Address\TaxDestination;
 use Taxcloud\Magento2\Model\Api;
 use Taxcloud\Magento2\Test\Unit\Double as Dbl;
 use Magento\Framework\App\Config\ScopeConfigInterface;
@@ -1967,10 +1968,15 @@ class ApiTest extends TestCase
      *
      * @return \Magento\Sales\Model\Order\Creditmemo (mock)
      */
-    private function buildTaxOnlyRefundExemptContext(bool $withValidAddress = true)
-    {
+    private function buildTaxOnlyRefundExemptContext(
+        bool $withValidAddress = true,
+        ?string $taxedDestination = null,
+        bool $verifyAddress = false
+    ) {
         $this->scopeConfig->method('getValue')
             ->willReturnMap([
+                ['tax/taxcloud_settings/verify_address', \Magento\Store\Model\ScopeInterface::SCOPE_STORE, null, $verifyAddress ? '1' : '0'],
+                ['tax/taxcloud_settings/cache_lifetime', \Magento\Store\Model\ScopeInterface::SCOPE_STORE, null, '0'],
                 ['tax/taxcloud_settings/enabled', \Magento\Store\Model\ScopeInterface::SCOPE_STORE, null, '1'],
                 ['tax/taxcloud_settings/logging', \Magento\Store\Model\ScopeInterface::SCOPE_STORE, null, '0'],
                 ['tax/taxcloud_settings/api_id', \Magento\Store\Model\ScopeInterface::SCOPE_STORE, null, 'test_api_id'],
@@ -2021,6 +2027,9 @@ class ApiTest extends TestCase
         $order->method('getAllVisibleItems')->willReturn([$orderItem]);
         $order->method('getBaseShippingAmount')->willReturn(0);
         $order->method('getShippingAddress')->willReturn($shippingAddress);
+        $order->method('getData')->willReturnCallback(
+            fn($key = '') => $key === TaxDestination::FIELD ? $taxedDestination : null
+        );
 
         $creditmemo = $this->createMock(\Magento\Sales\Model\Order\Creditmemo::class);
         $creditmemo->method('getOrder')->willReturn($order);
@@ -2424,8 +2433,11 @@ class ApiTest extends TestCase
      * params sent to TaxCloud — null when no call was made. Log messages are
      * collected into $logged.
      */
-    private function soapLookupParamsForAddress(array $addressOverrides, array &$logged): ?array
-    {
+    private function soapLookupParamsForAddress(
+        array $addressOverrides,
+        array &$logged,
+        ?callable $configureQuote = null
+    ): ?array {
         $this->configureBaseLookupScopeConfig('0', [
             ['tax/taxcloud_settings/logging', \Magento\Store\Model\ScopeInterface::SCOPE_STORE, null, '1'],
         ]);
@@ -2448,6 +2460,9 @@ class ApiTest extends TestCase
         $customer->method('getId')->willReturn(1);
         $quote = $this->createMock(\Magento\Quote\Model\Quote::class);
         $quote->method('getCustomer')->willReturn($customer);
+        if ($configureQuote !== null) {
+            $configureQuote($quote);
+        }
 
         $address = $this->buildAddressMockWithOverrides($addressOverrides + ['shippingAmount' => 5.0]);
         $shipping = $this->getMockBuilder(\Taxcloud\Magento2\Test\Unit\Double\QuoteAddressDouble::class)
@@ -4107,5 +4122,246 @@ class ApiTest extends TestCase
         $result = $this->api->lookupTaxes($itemsByType, $shippingAssignment, $quote);
 
         $this->assertSame(0, $result[Api::ITEM_TYPE_SHIPPING]);
+    }
+
+    // ─── Capture files the lookup Magento charged (V1 latest-lookup rule) ─────
+
+    /**
+     * One cart (quote 42) priced at two destinations, the in-memory cache
+     * wired, and a SOAP lookup answering a different tax per ZIP: 1.11 at
+     * 10001, 2.22 at 94101. Returns [quote, assignment10001, assignment94101,
+     * itemsByType, &$sentZips].
+     *
+     * @return array
+     */
+    private function buildOneCartTwoDestinations(array &$sentZips, bool $failSecondAt10001 = false): array
+    {
+        $this->configureBaseLookupScopeConfig('3600');
+
+        $regionFactoryReturn = $this->createMock(\Magento\Directory\Model\Region::class);
+        $regionFactoryReturn->method('load')->willReturnCallback(function ($id) {
+            $r = $this->getMockBuilder(\Taxcloud\Magento2\Test\Unit\Double\RegionDouble::class)
+                ->disableOriginalConstructor()
+                ->onlyMethods(['getCode'])
+                ->getMock();
+            $r->method('getCode')->willReturn($id === 1 ? 'NY' : 'CA');
+            return $r;
+        });
+        $this->regionFactory->method('create')->willReturn($regionFactoryReturn);
+
+        $customer = $this->createMock(\Magento\Customer\Api\Data\CustomerInterface::class);
+        $customer->method('getId')->willReturn(1);
+        $quote = $this->createMock(\Magento\Quote\Model\Quote::class);
+        $quote->method('getCustomer')->willReturn($customer);
+        $quote->method('getId')->willReturn(42);
+
+        $productTaxDetail = $this->getMockBuilder(\Taxcloud\Magento2\Test\Unit\Double\ItemDetailsDouble::class)
+            ->disableOriginalConstructor()
+            ->onlyMethods(['getRowTotal'])
+            ->getMock();
+        $productTaxDetail->method('getRowTotal')->willReturn(10.00);
+        $itemsByType = [Api::ITEM_TYPE_PRODUCT => ['item-1' => [Api::KEY_ITEM => $productTaxDetail]]];
+
+        $this->productTicService->method('getProductTic')->willReturn('00000');
+        $this->setUpPassThroughDataObject();
+        $this->wireInMemoryCache();
+        $this->useRealCartItemResponseHandler();
+
+        $calls10001 = 0;
+        $this->mockSoapClient->method('lookup')->willReturnCallback(
+            function ($params) use (&$sentZips, &$calls10001, $failSecondAt10001) {
+                $zip = $params['destination']['Zip5'];
+                $sentZips[] = $zip;
+                if ($zip === '10001' && ++$calls10001 === 2 && $failSecondAt10001) {
+                    throw new \SoapFault('SOAP-ERROR', 'Service unavailable');
+                }
+                return $this->buildBareLookupResponse($zip === '10001' ? 1.11 : 2.22);
+            }
+        );
+
+        return [
+            $quote,
+            $this->buildShippingAssignmentForLookup(regionId: 1, postcode: '10001', city: 'New York'),
+            $this->buildShippingAssignmentForLookup(regionId: 2, postcode: '94101', city: 'San Francisco'),
+            $itemsByType,
+        ];
+    }
+
+    /**
+     * The Andra sequence: the cart is priced live at one destination, then
+     * live at another (an estimate, an unverified address), then at the first
+     * again. The first answer is still cached, but TaxCloud's latest lookup
+     * for the cart is the second one, which is what AuthorizedWithCapture
+     * would file. So the cached answer must not be applied: the lookup goes
+     * live, and only then does the cache serve it.
+     */
+    public function testCachedAnswerForAnEarlierLookupOfTheCartIsLookedUpAgain()
+    {
+        $sentZips = [];
+        [$quote, $at10001, $at94101, $itemsByType] = $this->buildOneCartTwoDestinations($sentZips);
+
+        $this->api->lookupTaxes($itemsByType, $at10001, $quote);
+        $this->api->lookupTaxes($itemsByType, $at94101, $quote);
+        $third = $this->api->lookupTaxes($itemsByType, $at10001, $quote);
+        $fourth = $this->api->lookupTaxes($itemsByType, $at10001, $quote);
+
+        $this->assertSame(
+            ['10001', '94101', '10001'],
+            $sentZips,
+            'the third pricing must go live (TaxCloud held the 94101 lookup); the fourth is served from cache'
+        );
+        $this->assertSame(1.11, $third[Api::ITEM_TYPE_PRODUCT]['item-1']);
+        $this->assertSame(1.11, $fourth[Api::ITEM_TYPE_PRODUCT]['item-1']);
+    }
+
+    /**
+     * When that fresh lookup fails, the cached TaxCloud answer is still
+     * charged: falling back to Magento's rates (or no tax) would be worse
+     * than a capture that may file the other lookup.
+     */
+    public function testFailedRelookupKeepsChargingTheCachedAnswer()
+    {
+        $sentZips = [];
+        [$quote, $at10001, $at94101, $itemsByType] = $this->buildOneCartTwoDestinations($sentZips, true);
+        $this->taxCalculationService->expects($this->never())->method('calculateTax');
+
+        $this->api->lookupTaxes($itemsByType, $at10001, $quote);
+        $this->api->lookupTaxes($itemsByType, $at94101, $quote);
+        $third = $this->api->lookupTaxes($itemsByType, $at10001, $quote);
+
+        $this->assertSame(1.11, $third[Api::ITEM_TYPE_PRODUCT]['item-1']);
+    }
+
+    /**
+     * Each pricing records on the quote the destination it sent (after the
+     * before-event, i.e. after address verification), cached or live, so the
+     * order can be filed there.
+     */
+    public function testLookupRecordsTheDestinationItSentOnTheQuote()
+    {
+        $sentZips = [];
+        [$quote, $at10001, $at94101, $itemsByType] = $this->buildOneCartTwoDestinations($sentZips);
+        $recorded = [];
+        $quote->method('setData')->willReturnCallback(function ($key, $value = null) use (&$recorded, $quote) {
+            if ($key === TaxDestination::FIELD) {
+                $recorded[] = $value;
+            }
+            return $quote;
+        });
+
+        $this->api->lookupTaxes($itemsByType, $at10001, $quote);
+        $this->api->lookupTaxes($itemsByType, $at10001, $quote);
+
+        // Cleared at the start of each pricing, then set to what was sent.
+        $this->assertCount(4, $recorded);
+        $this->assertNull($recorded[0]);
+        $this->assertSame('10001', $recorded[1]['Zip5'] ?? null);
+        $this->assertSame('NY', $recorded[1]['State'] ?? null);
+        $this->assertSame('1 Main St', $recorded[1]['Address1'] ?? null);
+        $this->assertNull($recorded[2]);
+        $this->assertSame($recorded[1], $recorded[3], 'a cached pricing records its destination too');
+    }
+
+    /** An estimate placeholder is never recorded as a destination to file at. */
+    public function testEstimateLookupRecordsNoDestination()
+    {
+        $recorded = [];
+        $logged = [];
+        $params = $this->soapLookupParamsForAddress(
+            ['street' => null, 'city' => null],
+            $logged,
+            function ($quote) use (&$recorded) {
+                $quote->method('setData')->willReturnCallback(
+                    function ($key, $value = null) use (&$recorded, $quote) {
+                        if ($key === TaxDestination::FIELD) {
+                            $recorded[] = $value;
+                        }
+                        return $quote;
+                    }
+                );
+            }
+        );
+
+        $this->assertSame(EstimateAddress::PLACEHOLDER, $params['destination']['City']);
+        $this->assertNotEmpty($recorded);
+        $this->assertSame([null], array_values(array_unique($recorded, SORT_REGULAR)));
+    }
+
+    /**
+     * The exempt re-create files the order where its checkout lookup priced
+     * it, without verifying again.
+     */
+    public function testExemptReCreateUsesTheTaxedDestination()
+    {
+        $taxed = [
+            'Address1' => '1 MAIN ST', 'Address2' => '', 'City' => 'NEW YORK', 'State' => 'NY',
+            'Zip5' => '10001', 'Zip4' => '2345',
+        ];
+        $creditmemo = $this->buildTaxOnlyRefundExemptContext(
+            true,
+            TaxDestination::encode($taxed),
+            true
+        );
+        $this->mockSoapClient->expects($this->never())->method('verifyAddress');
+
+        $sentDestination = null;
+        $this->mockSoapClient->method('lookup')->willReturnCallback(function ($params) use (&$sentDestination) {
+            $sentDestination = $params['destination'];
+            return $this->okExemptLookupResponse();
+        });
+        $this->mockSoapClient->method('authorizedWithCapture')->willReturn(
+            $this->buildAuthorizedWithCaptureResponse('OK')
+        );
+
+        $this->assertTrue($this->api->returnOrder($creditmemo));
+        $this->assertSame($taxed, $sentDestination);
+    }
+
+    /**
+     * Without a recorded destination (an order placed before it was
+     * recorded) the order's address is verified the way the lookup's was.
+     */
+    public function testExemptReCreateVerifiesTheOrderAddressWithoutATaxedDestination()
+    {
+        $creditmemo = $this->buildTaxOnlyRefundExemptContext(true, null, true);
+        $this->mockSoapClient->expects($this->once())->method('verifyAddress')->willReturn(
+            $this->buildVerifyAddressResponse([
+                'ErrNumber' => 0, 'Address1' => '1 MAIN ST', 'Address2' => '', 'City' => 'NEW YORK',
+                'State' => 'NY', 'Zip5' => '10001', 'Zip4' => '2345',
+            ])
+        );
+
+        $sentDestination = null;
+        $this->mockSoapClient->method('lookup')->willReturnCallback(function ($params) use (&$sentDestination) {
+            $sentDestination = $params['destination'];
+            return $this->okExemptLookupResponse();
+        });
+        $this->mockSoapClient->method('authorizedWithCapture')->willReturn(
+            $this->buildAuthorizedWithCaptureResponse('OK')
+        );
+
+        $this->assertTrue($this->api->returnOrder($creditmemo));
+        $this->assertSame('2345', $sentDestination['Zip4'] ?? null);
+        $this->assertSame('1 MAIN ST', $sentDestination['Address1'] ?? null);
+    }
+
+    /** With Verify Address off the order's address is used as entered. */
+    public function testExemptReCreateUsesTheOrderAddressAsEnteredWhenVerifyIsOff()
+    {
+        $creditmemo = $this->buildTaxOnlyRefundExemptContext(true, null, false);
+        $this->mockSoapClient->expects($this->never())->method('verifyAddress');
+
+        $sentDestination = null;
+        $this->mockSoapClient->method('lookup')->willReturnCallback(function ($params) use (&$sentDestination) {
+            $sentDestination = $params['destination'];
+            return $this->okExemptLookupResponse();
+        });
+        $this->mockSoapClient->method('authorizedWithCapture')->willReturn(
+            $this->buildAuthorizedWithCaptureResponse('OK')
+        );
+
+        $this->assertTrue($this->api->returnOrder($creditmemo));
+        $this->assertEmpty($sentDestination['Zip4'] ?? null);
+        $this->assertSame('1 Main St', $sentDestination['Address1'] ?? null);
     }
 }

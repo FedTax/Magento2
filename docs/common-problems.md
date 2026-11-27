@@ -109,7 +109,10 @@ customer's order is the exception: a failed lookup charges it no tax.)
 ## Percentages differ slightly from TaxCloud's dashboard
 
 Normal — rounding. The **amounts** should match exactly. If the amounts differ,
-that is worth investigating.
+that is worth investigating: create a [diagnostics file](diagnostics.md) from the
+order and send it to support. In the log, a warning that a cached answer was used
+because a lookup failed means TaxCloud may have reported an earlier calculation
+for that cart (V1 SOAP only).
 
 ## Credentials are rejected
 

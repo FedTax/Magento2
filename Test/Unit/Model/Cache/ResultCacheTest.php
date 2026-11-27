@@ -525,4 +525,97 @@ class ResultCacheTest extends TestCase
 
         $this->assertEqualsWithDelta($expected, $cache->getLookupLifetime(), 5);
     }
+
+    /**
+     * An in-memory cache frontend and a JSON serializer, with Cache Lifetime
+     * $lifetime. Returns the storage array by reference.
+     *
+     * @return array
+     */
+    private function &wireInMemoryCache(int $lifetime): array
+    {
+        $storage = [];
+        $this->config->method('getCacheLifetime')->willReturn($lifetime);
+        $this->cacheType->method('load')->willReturnCallback(function ($key) use (&$storage) {
+            return $storage[$key]['data'] ?? false;
+        });
+        $this->cacheType->method('save')->willReturnCallback(
+            function ($data, $key, $tags = [], $ttl = null) use (&$storage) {
+                $storage[$key] = ['data' => $data, 'tags' => $tags, 'ttl' => $ttl];
+                return true;
+            }
+        );
+        $this->serializer->method('serialize')->willReturnCallback(fn($v) => json_encode($v));
+        $this->serializer->method('unserialize')->willReturnCallback(fn($v) => json_decode($v, true));
+
+        return $storage;
+    }
+
+    public function testALookupIsTheLatestForItsCartOnlyOnceMarked()
+    {
+        $this->wireInMemoryCache(3600);
+        $cache = $this->cache();
+        $params = ['apiLoginID' => 'acct', 'cartID' => '42', 'destination' => ['Zip5' => '10001']];
+
+        $this->assertFalse($cache->isLatestLookup($params), 'no record means TaxCloud may hold another lookup');
+
+        $cache->markLatestLookup($params);
+
+        $this->assertTrue($cache->isLatestLookup($params));
+    }
+
+    public function testMarkingAnotherLookupOfTheSameCartSupersedesTheFirst()
+    {
+        $this->wireInMemoryCache(3600);
+        $cache = $this->cache();
+        $zip5 = ['apiLoginID' => 'acct', 'cartID' => '42', 'destination' => ['Zip5' => '10001']];
+        $zip9 = ['apiLoginID' => 'acct', 'cartID' => '42', 'destination' => ['Zip5' => '10001', 'Zip4' => '2345']];
+        $otherCart = ['apiLoginID' => 'acct', 'cartID' => '43', 'destination' => ['Zip5' => '10001']];
+
+        $cache->markLatestLookup($zip9);
+        $cache->markLatestLookup($zip5);
+        $cache->markLatestLookup($otherCart);
+
+        $this->assertFalse($cache->isLatestLookup($zip9));
+        $this->assertTrue($cache->isLatestLookup($zip5));
+        $this->assertTrue($cache->isLatestLookup($otherCart), 'carts are tracked independently');
+    }
+
+    public function testTheLatestLookupRecordIsKeptPerAccount()
+    {
+        $this->wireInMemoryCache(3600);
+        $cache = $this->cache();
+
+        $cache->markLatestLookup(['apiLoginID' => 'acct-1', 'cartID' => '42', 'x' => 1]);
+
+        $this->assertFalse($cache->isLatestLookup(['apiLoginID' => 'acct-2', 'cartID' => '42', 'x' => 1]));
+    }
+
+    public function testTheLatestLookupRecordLivesAsLongAsTheLookupEntry()
+    {
+        $storage = &$this->wireInMemoryCache(3600);
+        $params = ['apiLoginID' => 'acct', 'cartID' => '42'];
+
+        $this->cache()->markLatestLookup($params);
+
+        $entry = $storage[(new CacheKeyBuilder())->forCartLookup('acct', '42')] ?? null;
+        $this->assertNotNull($entry);
+        $this->assertSame(['taxcloud_rates'], $entry['tags']);
+        $this->assertEqualsWithDelta(min(3600, $this->secondsUntilStoreMidnight()), $entry['ttl'], 2);
+    }
+
+    public function testNothingIsRecordedWhenCachingIsOff()
+    {
+        $this->config->method('getCacheLifetime')->willReturn(0);
+        $this->cacheType->expects($this->never())->method('save');
+
+        $this->cache()->markLatestLookup(['apiLoginID' => 'acct', 'cartID' => '42']);
+    }
+
+    public function testParamsWithoutACartIdCannotBeComparedAndCountAsTheLatest()
+    {
+        $this->wireInMemoryCache(3600);
+
+        $this->assertTrue($this->cache()->isLatestLookup(['apiLoginID' => 'acct']));
+    }
 }
