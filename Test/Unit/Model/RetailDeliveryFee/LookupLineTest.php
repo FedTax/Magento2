@@ -18,7 +18,6 @@ use Taxcloud\Magento2\Model\Config\TaxcloudConfig;
 use Taxcloud\Magento2\Model\Gateway\RequestBuilder;
 use Taxcloud\Magento2\Model\Gateway\Rest\RestRequestBuilder;
 use Taxcloud\Magento2\Model\ProductTicService;
-use Taxcloud\Magento2\Model\RefundDistributor;
 use Taxcloud\Magento2\Model\RetailDeliveryFee\FeeService;
 use Taxcloud\Magento2\Test\Unit\Double as Dbl;
 
@@ -59,7 +58,6 @@ class LookupLineTest extends TestCase
             $this->createMock(\Magento\Framework\App\Config\ScopeConfigInterface::class),
             $this->createMock(\Magento\Directory\Model\RegionFactory::class),
             $this->ticService,
-            $this->createMock(RefundDistributor::class),
             $this->feeService,
             new NullLogger(),
             new \Taxcloud\Magento2\Model\Address\TaxAddressResolver()

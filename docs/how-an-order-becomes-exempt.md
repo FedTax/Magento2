@@ -73,8 +73,9 @@ certificates could not be resolved.
 **The certificate was attached after the cart was priced.** The tax shown to
 the customer was calculated before the certificate applied, and the order kept
 it. The order has no exemption record, and the log has a warning that the
-certificate was not recorded because the order carries tax. Refund the tax, or
-have the customer place the order again.
+certificate was not recorded because the order carries tax. Refund the tax
+(see [Refunding only the tax](refunds.md#refunding-only-the-tax)), or have the
+customer place the order again.
 
 ## What is recorded on an exempt order
 

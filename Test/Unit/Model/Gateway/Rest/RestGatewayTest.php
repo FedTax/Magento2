@@ -1016,12 +1016,19 @@ class RestGatewayTest extends TestCase
     public function testReturnOrderSkipCaseSucceedsWithoutApiCall()
     {
         $gateway = $this->gateway();
-        $this->restRequestBuilder->method('buildRefundItems')->willReturn(
-            ['items' => [], 'wasTaxOnlyRefund' => false, 'skip' => true, 'fullRefund' => false]
-        );
+        $this->restRequestBuilder->method('buildRefundItems')->willReturn([
+            'items' => [], 'wasTaxOnlyRefund' => false, 'skip' => true, 'fullRefund' => false,
+            'skipReason' => 'credit memo refunds no items or shipping',
+        ]);
         $this->restClient->expects($this->never())->method('request');
+        $creditmemo = $this->creditmemoMock($this->orderMock());
+        // The reason travels on the memo to the refund observer's log line.
+        $creditmemo->expects($this->once())->method('setData')->with(
+            \Taxcloud\Magento2\Model\Gateway\RequestBuilder::RETURN_SKIPPED_KEY,
+            'credit memo refunds no items or shipping'
+        );
 
-        $this->assertTrue($gateway->returnOrder($this->creditmemoMock($this->orderMock())));
+        $this->assertTrue($gateway->returnOrder($creditmemo));
         $this->assertSame([], $this->dispatchedEvents);
     }
 

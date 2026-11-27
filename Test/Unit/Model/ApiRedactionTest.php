@@ -32,7 +32,6 @@ use Magento\Framework\Serialize\SerializerInterface;
 use Magento\Framework\DataObject;
 use Taxcloud\Magento2\Model\CartItemResponseHandler;
 use Taxcloud\Magento2\Model\ProductTicService;
-use Taxcloud\Magento2\Model\RefundDistributor;
 use Magento\Tax\Api\TaxCalculationInterface;
 use Magento\Tax\Api\Data\QuoteDetailsInterfaceFactory;
 use Magento\Tax\Api\Data\QuoteDetailsItemInterfaceFactory;
@@ -312,7 +311,6 @@ class ApiRedactionTest extends TestCase
             'quoteDetailsItemFactory' => $this->createMock(QuoteDetailsItemInterfaceFactory::class),
             'taxClassKeyFactory' => $this->createMock(TaxClassKeyInterfaceFactory::class),
             'customerAddressFactory' => $this->createMock(AddressInterfaceFactory::class),
-            'refundDistributor' => $this->createMock(RefundDistributor::class),
         ]);
     }
 }

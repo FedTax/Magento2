@@ -20,6 +20,7 @@ namespace Taxcloud\Magento2\Observer\Sales;
 use \Magento\Framework\Event\ObserverInterface;
 use \Magento\Framework\Event\Observer;
 use Taxcloud\Magento2\Model\Config\TaxcloudConfig;
+use Taxcloud\Magento2\Model\Gateway\RequestBuilder;
 use Taxcloud\Magento2\Model\Logging\GatewayLogger;
 use Taxcloud\Magento2\Model\OrderRule\ReportingPolicy;
 
@@ -112,7 +113,14 @@ class Refund implements ObserverInterface
         $orderNumber = $creditmemo->getOrder()->getIncrementId();
         try {
             if ($this->tcapi->returnOrder($creditmemo)) {
-                $this->tclogger->info('Refund for order ' . $orderNumber . ' recorded in TaxCloud');
+                $skipped = $creditmemo->getData(RequestBuilder::RETURN_SKIPPED_KEY);
+                if ($skipped) {
+                    $this->tclogger->info(
+                        'Refund for order ' . $orderNumber . ': nothing to report to TaxCloud (' . $skipped . ')'
+                    );
+                } else {
+                    $this->tclogger->info('Refund for order ' . $orderNumber . ' recorded in TaxCloud');
+                }
             } else {
                 // The gateway has already logged why; this line marks the outcome.
                 $this->tclogger->warning('Refund for order ' . $orderNumber . ' was NOT recorded in TaxCloud');

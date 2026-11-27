@@ -80,8 +80,11 @@ names the API it used: `(v3 REST)` or `(v1 SOAP)`.
 `"order_increment_id":"100000123"`. The capture ends with a line saying either
 `Order 100000123 captured in TaxCloud` or `Order 100000123 was NOT captured in
 TaxCloud`, with the reason on the line before it. Refunds end the same way:
-`Refund for order 100000123 recorded in TaxCloud`, or `was NOT recorded`. To
-follow one step from start to finish, search for its `correlation_id`.
+`Refund for order 100000123 recorded in TaxCloud`, or `was NOT recorded`. A
+credit memo with nothing to report — one that refunds only an adjustment — ends
+with `Refund for order 100000123: nothing to report to TaxCloud`, followed by
+the reason in brackets. To follow one step from start to finish, search for its
+`correlation_id`.
 
 **Why was there no tax?** Look around the time of the order for a skipped
 address, a destination outside the US (or a Canadian one while

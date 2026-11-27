@@ -672,6 +672,7 @@ class Api implements GatewayInterface
 
         $returnCart = $this->requestBuilder->buildReturnCartItems($creditmemo);
         if ($returnCart['skip']) {
+            $creditmemo->setData(RequestBuilder::RETURN_SKIPPED_KEY, $returnCart['skipReason']);
             return true;
         }
         $cartItems = $returnCart['cartItems'];
@@ -679,10 +680,15 @@ class Api implements GatewayInterface
 
         // A memo carrying the CO Retail Delivery Fee (full returns only, per
         // the creditmemo total collector) reverses it as a cart line when
-        // lines are sent, or via the no-cart-items flag when the empty
-        // "return the remainder" form is used.
+        // lines are sent — including the fee-only trailing memo, where the
+        // fee line is the whole return — or via the no-cart-items flag when
+        // the empty "return the remainder" form is used.
         $returnsRdf = (float) $creditmemo->getBaseTaxcloudRdfAmount() > 0;
-        $cartItems = $this->requestBuilder->appendReturnedRdfLine($cartItems, $creditmemo);
+        $cartItems = $this->requestBuilder->appendReturnedRdfLine(
+            $cartItems,
+            $creditmemo,
+            $returnCart['feeOnly']
+        );
 
         $params = $this->requestBuilder->buildReturnParams($order, $cartItems);
         $params['returnCoDeliveryFeeWhenNoCartItems'] = $returnsRdf && $cartItems === [];

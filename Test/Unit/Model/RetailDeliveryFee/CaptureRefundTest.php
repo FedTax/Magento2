@@ -16,7 +16,6 @@ use Taxcloud\Magento2\Model\Config\TaxcloudConfig;
 use Taxcloud\Magento2\Model\Gateway\RequestBuilder;
 use Taxcloud\Magento2\Model\Gateway\Rest\RestRequestBuilder;
 use Taxcloud\Magento2\Model\ProductTicService;
-use Taxcloud\Magento2\Model\RefundDistributor;
 use Taxcloud\Magento2\Model\RetailDeliveryFee\FeeService;
 use Taxcloud\Magento2\Test\Unit\Double as Dbl;
 
@@ -52,7 +51,6 @@ class CaptureRefundTest extends TestCase
             $this->createMock(\Magento\Framework\App\Config\ScopeConfigInterface::class),
             $this->createMock(\Magento\Directory\Model\RegionFactory::class),
             $ticService,
-            $this->createMock(RefundDistributor::class),
             $this->feeService,
             new NullLogger(),
             new \Taxcloud\Magento2\Model\Address\TaxAddressResolver()
@@ -126,6 +124,42 @@ class CaptureRefundTest extends TestCase
         $this->assertSame($cart, $this->builder->appendReturnedRdfLine($cart, $this->memoWithFee(0.0)));
     }
 
+    /**
+     * The trailing memo refunding only the fee: the fee line is the whole
+     * v1 return — exactly one line, never doubled.
+     */
+    public function testReturnedFeeLineIsTheWholeCartForAFeeOnlyMemo()
+    {
+        $appended = $this->builder->appendReturnedRdfLine([], $this->memoWithFee(0.31), true);
+
+        $this->assertCount(1, $appended);
+        $this->assertSame(FeeService::ITEM_ID, $appended[0]['ItemID']);
+        $this->assertSame(0, $appended[0]['Index']);
+        $this->assertSame(0.31, $appended[0]['Price']);
+        $this->assertSame(1, $appended[0]['Qty']);
+
+        // No fee on the memo: nothing to send even when flagged.
+        $this->assertSame([], $this->builder->appendReturnedRdfLine([], $this->memoWithFee(0.0), true));
+    }
+
+    public function testV3FeeOnlyMemoReferencesTheFeeAlone()
+    {
+        $restBuilder = $this->restBuilder();
+        $this->v1Builder->method('buildReturnCartItems')->willReturn([
+            'cartItems' => [],
+            'wasTaxOnlyRefund' => false,
+            'skip' => false,
+            'feeOnly' => true,
+            'skipReason' => null,
+        ]);
+
+        $result = $restBuilder->buildRefundItems($this->memoWithFee(0.31, $this->v3Order(0.31)));
+
+        $this->assertFalse($result['fullRefund'], 'a fee-only memo must not refund the whole order');
+        $this->assertFalse($result['skip']);
+        $this->assertSame([['itemId' => FeeService::ITEM_ID, 'quantity' => 1.0]], $result['items']);
+    }
+
     public function testV3PartialFullReturnReferencesTheFeeItem()
     {
         $restBuilder = $this->restBuilder();
@@ -145,9 +179,10 @@ class CaptureRefundTest extends TestCase
     public function testV3FullRefundSendsEmptyItemsWithoutFeeReference()
     {
         $restBuilder = $this->restBuilder();
+        // The tax-only refund is the one item-less memo sent as a full refund.
         $this->v1Builder->method('buildReturnCartItems')->willReturn([
             'cartItems' => [],
-            'wasTaxOnlyRefund' => false,
+            'wasTaxOnlyRefund' => true,
             'skip' => false,
         ]);
 

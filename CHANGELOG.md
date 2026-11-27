@@ -2,6 +2,33 @@
 
 All notable changes to the TaxCloud Magento 2 extension are documented here.
 
+## 1.6.3
+
+A bugfix release. Run `bin/magento setup:upgrade` after updating, and in production mode `bin/magento setup:di:compile` as well. There is no database change.
+
+### Fixed
+
+- **A credit memo with only an Adjustment Refund returned tax in TaxCloud that Magento never refunded.**
+  - Magento refunds no tax on an **Adjustment Refund**: it changes only the credit memo's total. A credit memo with no item quantities, no shipping and only an adjustment therefore refunds $0 of tax in Magento.
+  - The extension still spread the adjustment over the order's remaining lines and reported part of each line as returned, so TaxCloud gave back tax the store had kept. Every further adjustment-only credit memo on the same order did it again, and an adjustment as large as what remained on the order was reported as a return of the whole order.
+  - Such a credit memo now sends nothing to TaxCloud, on both V1 SOAP and V3 REST, and the log says `nothing to report to TaxCloud` with the reason instead of `recorded in TaxCloud`.
+  - A credit memo refunding items or shipping as well as an adjustment reports the items and shipping only, as before.
+  - Refunding only the tax is unchanged: a credit memo with no items or shipping whose total equals the order's tax still returns the order and files it again as exempt.
+
+  Returns filed by earlier versions are not corrected by updating.
+
+- **A credit memo refunding only the Colorado Retail Delivery Fee left the fee filed in TaxCloud.** When every item of an order had been refunded without the fee, the fee came back to the customer on a further credit memo with no items, but nothing was reported to TaxCloud for it. That credit memo now reverses the fee line alone, on both APIs.
+
+### Changed
+
+- **The adjustment distributor is removed.** `Taxcloud\Magento2\Model\RefundDistributor` is deleted and `Taxcloud\Magento2\Model\Gateway\RequestBuilder`'s constructor no longer takes it. Stores in production mode must run `bin/magento setup:di:compile` after updating; custom code constructing `RequestBuilder` directly needs the argument removed.
+
+### Tests
+
+- Unit tests for credit memos with only an adjustment, with items and an Adjustment Refund or Adjustment Fee, with shipping and an adjustment, with a zero-priced item and an adjustment, and with only the Colorado Retail Delivery Fee, on V1 SOAP and V3 REST, plus the refund log line for a credit memo with nothing to report.
+- Integration tests placing real orders and issuing real credit memos: an adjustment-only credit memo sends nothing and logs `nothing to report to TaxCloud`, and an item refunded next to an adjustment comes back alone at its refunded quantity, on V1 SOAP and on V3 REST; a credit memo refunding only the Colorado Retail Delivery Fee returns the fee line alone.
+- The long-SKU integration test now checks that an adjustment-only credit memo sends nothing on either API.
+
 ## 1.6.2
 
 A bugfix release for orders charged tax on shipping but not on their products. Run `bin/magento setup:upgrade` after updating. There is no database change and no cache needs flushing.

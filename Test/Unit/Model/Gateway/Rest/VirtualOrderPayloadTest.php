@@ -23,7 +23,6 @@ use Taxcloud\Magento2\Model\Config\TaxcloudConfig;
 use Taxcloud\Magento2\Model\Gateway\RequestBuilder;
 use Taxcloud\Magento2\Model\Gateway\Rest\RestRequestBuilder;
 use Taxcloud\Magento2\Model\ProductTicService;
-use Taxcloud\Magento2\Model\RefundDistributor;
 use Taxcloud\Magento2\Model\RetailDeliveryFee\FeeService;
 
 /**
@@ -73,7 +72,6 @@ class VirtualOrderPayloadTest extends TestCase
             $this->scopeConfig,
             $this->createMock(RegionFactory::class),
             $ticService,
-            $this->createMock(RefundDistributor::class),
             $this->createMock(FeeService::class),
             new NullLogger(),
             new TaxAddressResolver()

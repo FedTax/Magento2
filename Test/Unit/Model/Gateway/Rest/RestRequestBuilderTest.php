@@ -572,30 +572,6 @@ class RestRequestBuilderTest extends TestCase
         ], $result['items']);
     }
 
-    public function testRefundItemsConvertAdjustmentDistribution()
-    {
-        $builder = $this->builder();
-        $order = $this->order([], 10.0);
-        // RefundDistributor output: fractional quantities against effective
-        // prices; its shipping entry is (remaining amount, fractional qty).
-        $this->requestBuilder->method('buildReturnCartItems')->willReturn([
-            'cartItems' => [
-                ['ItemID' => 'sku-1', 'Index' => 0, 'TIC' => '0', 'Price' => 45.0, 'Qty' => 0.0473],
-                ['ItemID' => 'shipping', 'Index' => 1, 'TIC' => '11010', 'Price' => 10.0, 'Qty' => 0.0473],
-            ],
-            'wasTaxOnlyRefund' => false,
-            'skip' => false,
-        ]);
-
-        $result = $builder->buildRefundItems($this->creditmemoFor($order));
-
-        $this->assertSame([
-            ['itemId' => 'sku-1', 'quantity' => 0.0473],
-            // (10.0 × 0.0473) / 10.0 filed = 0.0473 of the filed line.
-            ['itemId' => 'shipping', 'quantity' => 0.0473],
-        ], $result['items']);
-    }
-
     public function testRefundItemsPassThroughSkip()
     {
         $builder = $this->builder();
@@ -603,12 +579,45 @@ class RestRequestBuilderTest extends TestCase
             'cartItems' => [],
             'wasTaxOnlyRefund' => false,
             'skip' => true,
+            'feeOnly' => false,
+            'skipReason' => 'credit memo refunds no items or shipping',
         ]);
 
         $result = $builder->buildRefundItems($this->creditmemoFor($this->order([])));
 
         $this->assertTrue($result['skip']);
+        $this->assertFalse($result['fullRefund']);
         $this->assertSame([], $result['items']);
+        $this->assertSame('credit memo refunds no items or shipping', $result['skipReason']);
+    }
+
+    /**
+     * The trailing memo refunding only the CO Retail Delivery Fee: the v1
+     * helper hands back no rows but flags feeOnly, so the refund references
+     * the fee line alone — not an empty list, which v3 would read as a full
+     * refund.
+     */
+    public function testRefundItemsReferenceTheFeeAloneForAFeeOnlyMemo()
+    {
+        $builder = $this->builder();
+        $this->requestBuilder->method('buildReturnCartItems')->willReturn([
+            'cartItems' => [],
+            'wasTaxOnlyRefund' => false,
+            'skip' => false,
+            'feeOnly' => true,
+            'skipReason' => null,
+        ]);
+        $creditmemo = $this->getMockBuilder(\Taxcloud\Magento2\Test\Unit\Double\CreditmemoDouble::class)
+            ->onlyMethods(['getOrder', 'getBaseTaxcloudRdfAmount'])
+            ->getMock();
+        $creditmemo->method('getOrder')->willReturn($this->order([], 10.0));
+        $creditmemo->method('getBaseTaxcloudRdfAmount')->willReturn(0.31);
+
+        $result = $builder->buildRefundItems($creditmemo);
+
+        $this->assertFalse($result['skip']);
+        $this->assertFalse($result['fullRefund']);
+        $this->assertSame([['itemId' => 'co-rdf', 'quantity' => 1.0]], $result['items']);
     }
 
     public function testRefundItemsMarkTaxOnlyAsFullRefund()
@@ -625,21 +634,6 @@ class RestRequestBuilderTest extends TestCase
         $this->assertTrue($result['wasTaxOnlyRefund']);
         $this->assertTrue($result['fullRefund']);
         $this->assertSame([], $result['items']);
-    }
-
-    public function testRefundItemsMarkDistributorFullReturnAsFullRefund()
-    {
-        $builder = $this->builder();
-        $this->requestBuilder->method('buildReturnCartItems')->willReturn([
-            'cartItems' => [],
-            'wasTaxOnlyRefund' => false,
-            'skip' => false,
-        ]);
-
-        $result = $builder->buildRefundItems($this->creditmemoFor($this->order([])));
-
-        $this->assertFalse($result['wasTaxOnlyRefund']);
-        $this->assertTrue($result['fullRefund']);
     }
 
     /**

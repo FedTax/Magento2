@@ -413,6 +413,7 @@ class RestGateway implements GatewayInterface
 
         $built = $this->restRequestBuilder->buildRefundItems($creditmemo);
         if ($built['skip']) {
+            $creditmemo->setData(RequestBuilder::RETURN_SKIPPED_KEY, $built['skipReason'] ?? null);
             return true;
         }
 

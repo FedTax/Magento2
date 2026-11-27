@@ -286,36 +286,38 @@ class RestRequestBuilder
      * Build the v3 refund items for a credit memo.
      *
      * Reuses the v1 return-cart logic (per-item quantities, tax-only
-     * detection, RefundDistributor for adjustment-only memos) and re-expresses
-     * it in v3 terms: itemId plus quantity only — v3 derives amounts from the
-     * filed order, so a partial dollar amount becomes a fractional quantity of
-     * the filed line. Shipping is the one line whose v1 entry carries an
+     * detection, skipping adjustment-only memos, the fee-only trailing memo)
+     * and re-expresses it in v3 terms: itemId plus quantity only — v3 derives
+     * amounts from the filed order, so a partial dollar amount becomes a
+     * fractional quantity of the filed line. Shipping is the one line whose v1 entry carries an
      * amount rather than a quantity, so it converts as
      * refunded/filed-amount.
      *
      * Result flags mirror the v1 helper: skip (nothing meaningful to send —
-     * report success without an API call), wasTaxOnlyRefund (full refund then
-     * exempt re-create), and fullRefund (send no items: v3 refunds the whole
-     * order, which also keeps TaxCloud-owned fee lines like the CO retail
-     * delivery fee included).
+     * report success without an API call; skipReason says why),
+     * wasTaxOnlyRefund (full refund then exempt re-create), and fullRefund
+     * (send no items: v3 refunds the whole order, which also keeps
+     * TaxCloud-owned fee lines like the CO retail delivery fee included).
      *
      * @param \Magento\Sales\Model\Order\Creditmemo $creditmemo
-     * @return array{items: array, wasTaxOnlyRefund: bool, skip: bool, fullRefund: bool}
+     * @return array{items: array, wasTaxOnlyRefund: bool, skip: bool, fullRefund: bool, skipReason: ?string}
      */
     public function buildRefundItems($creditmemo)
     {
         $built = $this->requestBuilder->buildReturnCartItems($creditmemo);
         if ($built['skip']) {
-            return ['items' => [], 'wasTaxOnlyRefund' => false, 'skip' => true, 'fullRefund' => false];
+            return $this->skippedRefund($built['skipReason'] ?? 'nothing to refund');
         }
 
         $order = $creditmemo->getOrder();
+        $feeOnly = !empty($built['feeOnly']);
 
-        // A full refund is signalled by the v1 builder returning no rows
-        // (tax-only refunds, distributor full-return) — decided BEFORE the
-        // conversion below, so dropped zero-charge rows can never be mistaken
-        // for a refund-everything instruction.
-        $fullRefund = $built['cartItems'] === [];
+        // A full refund is signalled by the v1 builder returning no rows for
+        // a tax-only refund — decided BEFORE the conversion below, so dropped
+        // zero-charge rows can never be mistaken for a refund-everything
+        // instruction. A fee-only memo also has no rows, but lists the fee
+        // reference below instead.
+        $fullRefund = $built['cartItems'] === [] && !$feeOnly;
 
         // v3 refunds are itemId-keyed and reject duplicate references, but
         // composite credit memos carry the same SKU twice (the configurable
@@ -352,12 +354,12 @@ class RestRequestBuilder
             $items[] = ['itemId' => $itemId, 'quantity' => $quantity];
         }
 
-        if (!$fullRefund && $items === []) {
+        if (!$fullRefund && !$feeOnly && $items === []) {
             // Every row was zero-charge (e.g. a free item refunded alone):
             // nothing meaningful to send — succeed without an API call rather
             // than submitting an empty list v3 would read as a full refund.
             $this->logger->info('buildRefundItems: only zero-charge rows to refund; skipping TaxCloud call');
-            return ['items' => [], 'wasTaxOnlyRefund' => false, 'skip' => true, 'fullRefund' => false];
+            return $this->skippedRefund('credit memo refunds only lines that were charged nothing');
         }
 
         // A memo carrying the Colorado Retail Delivery Fee (the creditmemo
@@ -374,6 +376,24 @@ class RestRequestBuilder
             'wasTaxOnlyRefund' => $built['wasTaxOnlyRefund'],
             'skip' => false,
             'fullRefund' => $fullRefund,
+            'skipReason' => null,
+        ];
+    }
+
+    /**
+     * A buildRefundItems() result that sends nothing.
+     *
+     * @param string $reason
+     * @return array{items: array, wasTaxOnlyRefund: bool, skip: bool, fullRefund: bool, skipReason: ?string}
+     */
+    private function skippedRefund(string $reason): array
+    {
+        return [
+            'items' => [],
+            'wasTaxOnlyRefund' => false,
+            'skip' => true,
+            'fullRefund' => false,
+            'skipReason' => $reason,
         ];
     }
 

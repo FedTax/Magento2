@@ -28,7 +28,6 @@ use Taxcloud\Magento2\Model\ItemIdResolver;
 use Taxcloud\Magento2\Model\Config\TaxcloudConfig;
 use Taxcloud\Magento2\Model\PostalCodeParser;
 use Taxcloud\Magento2\Model\ProductTicService;
-use Taxcloud\Magento2\Model\RefundDistributor;
 use Taxcloud\Magento2\Model\RetailDeliveryFee\FeeService;
 
 /**
@@ -46,6 +45,13 @@ class RequestBuilder
     public const KEY_ITEM = 'item';
     public const COUNTRY_US = 'US';
     public const COUNTRY_CANADA = 'CA';
+
+    /**
+     * Transient credit memo data key: why a return sent nothing to TaxCloud.
+     * Set by the gateway on a skipped return and read by the refund observer
+     * for its outcome log line. Not a column, so saving the memo ignores it.
+     */
+    public const RETURN_SKIPPED_KEY = 'taxcloud_return_skipped';
 
     /**
      * @var TaxcloudConfig
@@ -68,11 +74,6 @@ class RequestBuilder
     private $productTicService;
 
     /**
-     * @var RefundDistributor
-     */
-    private $refundDistributor;
-
-    /**
      * @var LoggerInterface
      */
     private $logger;
@@ -92,7 +93,6 @@ class RequestBuilder
      * @param ScopeConfigInterface $scopeConfig
      * @param RegionFactory        $regionFactory
      * @param ProductTicService    $productTicService
-     * @param RefundDistributor    $refundDistributor
      * @param FeeService           $feeService
      * @param LoggerInterface|null $logger
      * @param TaxAddressResolver|null $addressResolver Defaulted, not optional in
@@ -107,7 +107,6 @@ class RequestBuilder
         ScopeConfigInterface $scopeConfig,
         RegionFactory $regionFactory,
         ProductTicService $productTicService,
-        RefundDistributor $refundDistributor,
         FeeService $feeService,
         ?LoggerInterface $logger = null,
         ?TaxAddressResolver $addressResolver = null
@@ -116,7 +115,6 @@ class RequestBuilder
         $this->scopeConfig = $scopeConfig;
         $this->regionFactory = $regionFactory;
         $this->productTicService = $productTicService;
-        $this->refundDistributor = $refundDistributor;
         $this->feeService = $feeService;
         $this->logger = $logger ?? new NullLogger();
         $this->addressResolver = $addressResolver ?? new TaxAddressResolver();
@@ -370,13 +368,24 @@ class RequestBuilder
     /**
      * Build the Returned cart items for a credit memo.
      *
-     * Handles the three empty-cart cases: a tax-only refund (flagged for exempt
-     * re-create), an adjustment-only refund routed through the RefundDistributor
-     * (which may skip entirely or replace the cart items), and a normal
-     * item/shipping return.
+     * A return names exactly what the memo refunds: product rows with a
+     * refunded quantity and the refunded shipping. An Adjustment Refund or
+     * Adjustment Fee is never reported — Magento refunds no tax on it, so
+     * TaxCloud must not either.
+     *
+     * When no item or shipping line remains, three cases are told apart:
+     *  - a tax-only refund (the memo total equals the order's tax): the cart
+     *    is left empty — the "return the whole order" form — and flagged for
+     *    the exempt re-create;
+     *  - a memo carrying the Colorado Retail Delivery Fee (the trailing memo
+     *    after the items were refunded): feeOnly, so each gateway sends the
+     *    fee line alone;
+     *  - anything else (an adjustment-only memo): skip, with the reason. An
+     *    empty cart must never be sent for it, since both APIs read that as
+     *    a full return.
      *
      * @param \Magento\Sales\Model\Order\Creditmemo $creditmemo
-     * @return array{cartItems: array, wasTaxOnlyRefund: bool, skip: bool}
+     * @return array{cartItems: array, wasTaxOnlyRefund: bool, skip: bool, feeOnly: bool, skipReason: ?string}
      */
     public function buildReturnCartItems($creditmemo)
     {
@@ -434,39 +443,74 @@ class RequestBuilder
             ];
         }
 
-        // Tax-only refund: no product/shipping returned, refund amount equals order tax.
-        // Flow: return full order in TaxCloud, then re-create order as exempt.
-        $wasTaxOnlyRefund = false;
-        if (empty($cartItems)) {
-            $orderTax = (float) $order->getBaseTaxAmount();
-            $refundTotal = (float) $creditmemo->getBaseGrandTotal();
-            $isTaxOnlyRefund = $orderTax > 0
-                && abs($refundTotal - $orderTax) < 0.02;
-
-            if ($isTaxOnlyRefund) {
-                $this->logger->info('returnOrder: tax-only refund detected; will re-create as exempt after Returned');
-                $wasTaxOnlyRefund = true;
-            } else {
-                // Adjustment-only credit memo (no items, no shipping, not tax-only).
-                // Without this guard, an empty cartItems array would tell TaxCloud
-                // to return the entire order. Instead, distribute the adjustment
-                // proportionally across remaining (unrefunded) items + shipping.
-                $distribution = $this->refundDistributor->distribute($creditmemo);
-                $this->logger->info(
-                    'returnOrder: adjustment-only refund; distributor action=' . $distribution['action']
-                    . ' (' . $distribution['reason'] . ')'
-                );
-                if ($distribution['action'] === RefundDistributor::ACTION_SKIP) {
-                    // Nothing meaningful to send to TaxCloud; treat as success.
-                    return ['cartItems' => [], 'wasTaxOnlyRefund' => false, 'skip' => true];
-                }
-                // ACTION_FULL_RETURN leaves cartItems empty (TaxCloud returns the remainder).
-                // ACTION_DISTRIBUTE replaces cartItems with the proportional distribution.
-                $cartItems = $distribution['cartItems'];
-            }
+        if ($cartItems !== []) {
+            return $this->returnCart($cartItems);
         }
 
-        return ['cartItems' => $cartItems, 'wasTaxOnlyRefund' => $wasTaxOnlyRefund, 'skip' => false];
+        // Tax-only refund: no product/shipping returned, refund amount equals order tax.
+        // Flow: return full order in TaxCloud, then re-create order as exempt.
+        $orderTax = (float) $order->getBaseTaxAmount();
+        $refundTotal = (float) $creditmemo->getBaseGrandTotal();
+        if ($orderTax > 0 && abs($refundTotal - $orderTax) < 0.02) {
+            $this->logger->info('returnOrder: tax-only refund detected; will re-create as exempt after Returned');
+            return $this->returnCart([], true);
+        }
+
+        // The trailing memo completing a return whose items were refunded
+        // earlier: the creditmemo total collector granted it the CO Retail
+        // Delivery Fee, which is all there is to reverse.
+        if ((float) $creditmemo->getBaseTaxcloudRdfAmount() > 0) {
+            $this->logger->info(
+                'returnOrder: credit memo refunds only the Colorado Retail Delivery Fee; returning the fee line alone'
+            );
+            return $this->returnCart([], false, true);
+        }
+
+        $reason = sprintf(
+            'credit memo refunds no items or shipping (adjustment refund %s, adjustment fee %s, memo tax %s)',
+            $this->formatAmount($creditmemo->getBaseAdjustmentPositive()),
+            $this->formatAmount($creditmemo->getBaseAdjustmentNegative()),
+            $this->formatAmount($creditmemo->getBaseTaxAmount())
+        );
+        $this->logger->info('returnOrder: ' . $reason . '; nothing to return to TaxCloud');
+
+        return [
+            'cartItems' => [],
+            'wasTaxOnlyRefund' => false,
+            'skip' => true,
+            'feeOnly' => false,
+            'skipReason' => $reason,
+        ];
+    }
+
+    /**
+     * Shape a non-skipped buildReturnCartItems() result.
+     *
+     * @param array $cartItems
+     * @param bool  $wasTaxOnlyRefund
+     * @param bool  $feeOnly
+     * @return array{cartItems: array, wasTaxOnlyRefund: bool, skip: bool, feeOnly: bool, skipReason: ?string}
+     */
+    private function returnCart(array $cartItems, bool $wasTaxOnlyRefund = false, bool $feeOnly = false): array
+    {
+        return [
+            'cartItems' => $cartItems,
+            'wasTaxOnlyRefund' => $wasTaxOnlyRefund,
+            'skip' => false,
+            'feeOnly' => $feeOnly,
+            'skipReason' => null,
+        ];
+    }
+
+    /**
+     * Two-decimal rendering of a memo amount for the log.
+     *
+     * @param mixed $amount
+     * @return string
+     */
+    private function formatAmount($amount): string
+    {
+        return number_format((float) $amount, 2, '.', '');
     }
 
     /**
@@ -539,18 +583,20 @@ class RequestBuilder
      * the credit memo carries the fee (granted by the creditmemo total
      * collector on full returns only).
      *
-     * Only touches a non-empty cart: an empty Returned cart is the "return
-     * the remainder" form, where the fee travels via the
-     * returnCoDeliveryFeeWhenNoCartItems flag instead of a line.
+     * An empty Returned cart is normally the "return the remainder" form,
+     * where the fee travels via the returnCoDeliveryFeeWhenNoCartItems flag
+     * instead of a line, so it is left alone — unless the memo refunds the
+     * fee and nothing else ($feeOnly), when the fee line is the whole return.
      *
      * @param array $cartItems v1 Returned cart items
      * @param \Magento\Sales\Model\Order\Creditmemo $creditmemo
+     * @param bool $feeOnly the memo refunds only the fee (see buildReturnCartItems)
      * @return array
      */
-    public function appendReturnedRdfLine(array $cartItems, $creditmemo)
+    public function appendReturnedRdfLine(array $cartItems, $creditmemo, bool $feeOnly = false)
     {
         $amount = (float) $creditmemo->getBaseTaxcloudRdfAmount();
-        if ($amount <= 0 || $cartItems === []) {
+        if ($amount <= 0 || ($cartItems === [] && !$feeOnly)) {
             return $cartItems;
         }
 

@@ -229,8 +229,8 @@ class RestLiveApiTest extends IntegrationTestCase
             'duplicate detail must match RestGateway::isDuplicateOrder() or captures will double-report failures'
         );
 
-        // Fractional quantities express partial-amount refunds (adjustment
-        // distribution, partial shipping) — v3 must accept and echo them.
+        // Fractional quantities express partial-amount refunds (partial
+        // shipping) — v3 must accept and echo them.
         $refund = $client->request(
             'POST',
             '/orders/refunds/' . rawurlencode($orderId),

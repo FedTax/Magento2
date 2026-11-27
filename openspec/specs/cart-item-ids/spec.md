@@ -41,7 +41,6 @@ The item ID SHALL be derived from the line's SKU alone, with no stored state, an
 - the tax lookup,
 - the v3 order filed at capture,
 - the return built from a credit memo,
-- the adjustment-only distribution,
 - the full-order cart used for full returns and exempt re-creates.
 
 A line with a long SKU SHALL therefore be named by the same item ID from lookup through refund.

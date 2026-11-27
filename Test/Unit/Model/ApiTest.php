@@ -35,7 +35,6 @@ use Magento\Framework\Serialize\SerializerInterface;
 use Magento\Framework\DataObject;
 use Taxcloud\Magento2\Model\CartItemResponseHandler;
 use Taxcloud\Magento2\Model\ProductTicService;
-use Taxcloud\Magento2\Model\RefundDistributor;
 use Magento\Tax\Api\TaxCalculationInterface;
 use Magento\Tax\Api\Data\QuoteDetailsInterfaceFactory;
 use Magento\Tax\Api\Data\QuoteDetailsItemInterfaceFactory;
@@ -66,7 +65,6 @@ class ApiTest extends TestCase
     private $taxClassKeyFactory;
     private $customerAddressFactory;
     private $customerAddressRegionFactory;
-    private $refundDistributor;
     private $mockSoapClient;
     private $mockDataObject;
     private $capturedLookupParams;
@@ -90,14 +88,6 @@ class ApiTest extends TestCase
         $this->taxClassKeyFactory = $this->createMock(TaxClassKeyInterfaceFactory::class);
         $this->customerAddressFactory = $this->createMock(AddressInterfaceFactory::class);
         $this->customerAddressRegionFactory = $this->createMock(RegionInterfaceFactory::class);
-        $this->refundDistributor = $this->createMock(RefundDistributor::class);
-        // Default: behave like the original empty-cartItems path (full return) so existing
-        // tests that don't care about adjustment-only refunds continue to work as before.
-        $this->refundDistributor->method('distribute')->willReturn([
-            'action'    => RefundDistributor::ACTION_FULL_RETURN,
-            'cartItems' => [],
-            'reason'    => 'test default',
-        ]);
         $this->mockSoapClient = $this->getMockBuilder(Dbl\SoapClientDouble::class)
             ->onlyMethods(['Returned', 'lookup', 'authorizedWithCapture', 'OrderDetails', 'GetExemptCertificates', 'verifyAddress'])
             ->getMock();
@@ -133,7 +123,6 @@ class ApiTest extends TestCase
             'quoteDetailsItemFactory' => $this->quoteDetailsItemFactory,
             'taxClassKeyFactory' => $this->taxClassKeyFactory,
             'customerAddressFactory' => $this->customerAddressFactory,
-            'refundDistributor' => $this->refundDistributor,
         ]);
     }
 
@@ -148,76 +137,14 @@ class ApiTest extends TestCase
         $this->constructApi();
     }
 
-    public function testReturnOrderIncludesReturnCoDeliveryFeeWhenNoCartItems()
-    {
-        // Mock configuration
-        $this->scopeConfig->method('getValue')
-            ->willReturnMap([
-                ['tax/taxcloud_settings/enabled', \Magento\Store\Model\ScopeInterface::SCOPE_STORE, null, '1'],
-                ['tax/taxcloud_settings/logging', \Magento\Store\Model\ScopeInterface::SCOPE_STORE, null, '1'],
-                ['tax/taxcloud_settings/api_id', \Magento\Store\Model\ScopeInterface::SCOPE_STORE, null, 'test_api_id'],
-                ['tax/taxcloud_settings/api_key', \Magento\Store\Model\ScopeInterface::SCOPE_STORE, null, 'test_api_key'],
-                ['tax/taxcloud_settings/default_tic', \Magento\Store\Model\ScopeInterface::SCOPE_STORE, null, '00000'],
-                ['tax/taxcloud_settings/shipping_tic', \Magento\Store\Model\ScopeInterface::SCOPE_STORE, null, '11010']
-            ]);
-
-        // Mock SOAP client
-        $this->soapClientFactory->method('create')
-            ->willReturn($this->mockSoapClient);
-
-        // Mock data object for event handling
-        $this->objectFactory->method('create')
-            ->willReturn($this->mockDataObject);
-
-        // Mock credit memo
-        $creditmemo = $this->createMock(\Magento\Sales\Model\Order\Creditmemo::class);
-        $order = $this->createMock(\Magento\Sales\Model\Order::class);
-        $order->method('getIncrementId')->willReturn('TEST_ORDER_123');
-        $order->method('getBaseTaxAmount')->willReturn(0);
-
-        $creditmemo->method('getOrder')->willReturn($order);
-        $creditmemo->method('getAllItems')->willReturn([]);
-        $creditmemo->method('getShippingAmount')->willReturn(0);
-
-        // Mock successful SOAP response
-        $mockResponse = new \stdClass();
-        $mockResponse->ReturnedResult = new \stdClass();
-        $mockResponse->ReturnedResult->ResponseType = 'OK';
-        $mockResponse->ReturnedResult->Messages = [];
-
-        $this->mockSoapClient->method('Returned')
-            ->willReturn($mockResponse);
-
-        // Mock data object methods
-        $this->mockDataObject->method('setParams')->willReturnSelf();
-        $this->mockDataObject->method('getParams')->willReturn([
-            'apiLoginID' => 'test_api_id',
-            'apiKey' => 'test_api_key',
-            'orderID' => 'TEST_ORDER_123',
-            'cartItems' => [],
-            'returnedDate' => '2025-01-03T00:00:00+00:00',
-            'returnCoDeliveryFeeWhenNoCartItems' => false
-        ]);
-        $this->mockDataObject->method('setResult')->willReturnSelf();
-        $this->mockDataObject->method('getResult')->willReturn([
-            'ResponseType' => 'OK',
-            'Messages' => []
-        ]);
-
-        // Execute the method
-        $result = $this->api->returnOrder($creditmemo);
-
-        // Assert the result
-        $this->assertTrue($result, 'returnOrder should return true for successful refund');
-    }
-
     /**
-     * A no-cart-items full return on a memo carrying the CO Retail Delivery
-     * Fee must drive returnCoDeliveryFeeWhenNoCartItems=true — the empty
-     * Returned cart reverses the remainder, and only this flag tells TaxCloud
-     * to return the fee with it.
+     * Shared SOAP set-up for the fee tests below: credentials, a Returned
+     * that answers OK, and a before-event pass-through that captures the
+     * params the module built (its own decision, pre-observers).
+     *
+     * @param array|null $capturedParams receives the Returned params
      */
-    public function testReturnOrderWithFeeAndNoCartItemsDrivesTheRdfFlag()
+    private function captureReturnedParams(&$capturedParams): void
     {
         $this->scopeConfig->method('getValue')
             ->willReturnMap([
@@ -228,29 +155,12 @@ class ApiTest extends TestCase
         $this->soapClientFactory->method('create')->willReturn($this->mockSoapClient);
         $this->objectFactory->method('create')->willReturn($this->mockDataObject);
 
-        $order = $this->getMockBuilder(Dbl\OrderDouble::class)
-            ->onlyMethods(['getIncrementId', 'getBaseTaxAmount'])
-            ->getMock();
-        $order->method('getIncrementId')->willReturn('TEST_ORDER_RDF');
-        $order->method('getBaseTaxAmount')->willReturn(0);
-
-        $creditmemo = $this->getMockBuilder(Dbl\CreditmemoDouble::class)
-            ->onlyMethods(['getOrder', 'getAllItems', 'getShippingAmount', 'getBaseTaxcloudRdfAmount'])
-            ->getMock();
-        $creditmemo->method('getOrder')->willReturn($order);
-        $creditmemo->method('getAllItems')->willReturn([]);
-        $creditmemo->method('getShippingAmount')->willReturn(0);
-        $creditmemo->method('getBaseTaxcloudRdfAmount')->willReturn(0.31);
-
         $mockResponse = new \stdClass();
         $mockResponse->ReturnedResult = new \stdClass();
         $mockResponse->ReturnedResult->ResponseType = 'OK';
         $mockResponse->ReturnedResult->Messages = [];
         $this->mockSoapClient->method('Returned')->willReturn($mockResponse);
 
-        // The flag must already be true in the params handed to the
-        // before-event — that is the module's own decision, pre-observers.
-        $capturedParams = null;
         $this->mockDataObject->method('setParams')->willReturnCallback(
             function ($params) use (&$capturedParams) {
                 $capturedParams = $params;
@@ -267,6 +177,36 @@ class ApiTest extends TestCase
             'ResponseType' => 'OK',
             'Messages' => []
         ]);
+    }
+
+    /**
+     * A full return (the tax-only refund's empty Returned cart) of a memo
+     * carrying the CO Retail Delivery Fee must drive
+     * returnCoDeliveryFeeWhenNoCartItems=true — the empty cart reverses the
+     * remainder, and only this flag tells TaxCloud to return the fee with it.
+     */
+    public function testReturnOrderWithFeeAndNoCartItemsDrivesTheRdfFlag()
+    {
+        $capturedParams = null;
+        $this->captureReturnedParams($capturedParams);
+
+        $order = $this->getMockBuilder(Dbl\OrderDouble::class)
+            ->onlyMethods(['getIncrementId', 'getBaseTaxAmount', 'getAllVisibleItems', 'getBaseShippingAmount'])
+            ->getMock();
+        $order->method('getIncrementId')->willReturn('TEST_ORDER_RDF');
+        $order->method('getBaseTaxAmount')->willReturn(5.0);
+        // The tax-only refund's exempt re-create reads the order's lines.
+        $order->method('getAllVisibleItems')->willReturn([]);
+        $order->method('getBaseShippingAmount')->willReturn(0.0);
+
+        $creditmemo = $this->getMockBuilder(Dbl\CreditmemoDouble::class)
+            ->onlyMethods(['getOrder', 'getAllItems', 'getShippingAmount', 'getBaseGrandTotal', 'getBaseTaxcloudRdfAmount'])
+            ->getMock();
+        $creditmemo->method('getOrder')->willReturn($order);
+        $creditmemo->method('getAllItems')->willReturn([]);
+        $creditmemo->method('getShippingAmount')->willReturn(0);
+        $creditmemo->method('getBaseGrandTotal')->willReturn(5.0); // tax-only
+        $creditmemo->method('getBaseTaxcloudRdfAmount')->willReturn(0.31);
 
         $this->assertTrue($this->api->returnOrder($creditmemo));
         $this->assertIsArray($capturedParams);
@@ -275,6 +215,86 @@ class ApiTest extends TestCase
             'A no-cart-items return of a fee-carrying memo must return the fee via the flag'
         );
         $this->assertSame([], $capturedParams['cartItems']);
+    }
+
+    /**
+     * The trailing memo — item-less, after the items were refunded earlier,
+     * carrying only the CO Retail Delivery Fee — returns the fee line alone:
+     * one line, and the no-cart-items flag false, so neither the rest of the
+     * order nor any unrefunded shipping comes back with it.
+     */
+    public function testReturnOrderFeeOnlyMemoSendsTheFeeLineAlone()
+    {
+        $capturedParams = null;
+        $this->captureReturnedParams($capturedParams);
+
+        $order = $this->getMockBuilder(Dbl\OrderDouble::class)
+            ->onlyMethods(['getIncrementId', 'getBaseTaxAmount'])
+            ->getMock();
+        $order->method('getIncrementId')->willReturn('TEST_ORDER_RDF_TRAIL');
+        $order->method('getBaseTaxAmount')->willReturn(7.40);
+
+        $creditmemo = $this->getMockBuilder(Dbl\CreditmemoDouble::class)
+            ->onlyMethods(['getOrder', 'getAllItems', 'getShippingAmount', 'getBaseGrandTotal', 'getBaseTaxcloudRdfAmount'])
+            ->getMock();
+        $creditmemo->method('getOrder')->willReturn($order);
+        $creditmemo->method('getAllItems')->willReturn([]);
+        $creditmemo->method('getShippingAmount')->willReturn(0);
+        $creditmemo->method('getBaseGrandTotal')->willReturn(0.31);
+        $creditmemo->method('getBaseTaxcloudRdfAmount')->willReturn(0.31);
+
+        $this->assertTrue($this->api->returnOrder($creditmemo));
+        $this->assertIsArray($capturedParams);
+        $this->assertFalse($capturedParams['returnCoDeliveryFeeWhenNoCartItems']);
+        $this->assertCount(1, $capturedParams['cartItems']);
+        $this->assertSame(\Taxcloud\Magento2\Model\RetailDeliveryFee\FeeService::ITEM_ID, $capturedParams['cartItems'][0]['ItemID']);
+        $this->assertEqualsWithDelta(0.31, $capturedParams['cartItems'][0]['Price'], 0.0001);
+        $this->assertSame(1, $capturedParams['cartItems'][0]['Qty']);
+        $this->assertNull($creditmemo->getData(\Taxcloud\Magento2\Model\Gateway\RequestBuilder::RETURN_SKIPPED_KEY));
+    }
+
+    /**
+     * An item refunded next to an Adjustment Refund is returned alone, at
+     * its refunded quantity: the adjustment adds no line.
+     */
+    public function testReturnOrderSendsOnlyTheItemsNextToAnAdjustment()
+    {
+        $capturedParams = null;
+        $this->captureReturnedParams($capturedParams);
+        $this->productTicService->method('getProductTic')->willReturn('20000');
+
+        $order = $this->getMockBuilder(Dbl\OrderDouble::class)
+            ->onlyMethods(['getIncrementId', 'getBaseTaxAmount'])
+            ->getMock();
+        $order->method('getIncrementId')->willReturn('TEST_ORDER_ADJ_ITEMS');
+        $order->method('getBaseTaxAmount')->willReturn(7.40);
+
+        $orderItem = $this->createMock(\Magento\Sales\Model\Order\Item::class);
+        $orderItem->method('getSku')->willReturn('SKU-1');
+        $refunded = $this->createMock(\Magento\Sales\Model\Order\Creditmemo\Item::class);
+        $refunded->method('getQty')->willReturn(1.0);
+        $refunded->method('getOrderItem')->willReturn($orderItem);
+        $refunded->method('getPrice')->willReturn(20.0);
+        $refunded->method('getDiscountAmount')->willReturn(0.0);
+        $kept = $this->createMock(\Magento\Sales\Model\Order\Creditmemo\Item::class);
+        $kept->method('getQty')->willReturn(0.0);
+
+        $creditmemo = $this->getMockBuilder(Dbl\CreditmemoDouble::class)
+            ->onlyMethods(['getOrder', 'getAllItems', 'getShippingAmount', 'getBaseGrandTotal', 'getBaseAdjustmentPositive'])
+            ->getMock();
+        $creditmemo->method('getOrder')->willReturn($order);
+        $creditmemo->method('getAllItems')->willReturn([$refunded, $kept]);
+        $creditmemo->method('getShippingAmount')->willReturn(0);
+        $creditmemo->method('getBaseGrandTotal')->willReturn(31.48);
+        $creditmemo->method('getBaseAdjustmentPositive')->willReturn(10.0);
+
+        $this->assertTrue($this->api->returnOrder($creditmemo));
+        $this->assertIsArray($capturedParams);
+        $this->assertSame(
+            [['ItemID' => 'SKU-1', 'Index' => 0, 'TIC' => '20000', 'Price' => 20.0, 'Qty' => 1.0]],
+            $capturedParams['cartItems']
+        );
+        $this->assertFalse($capturedParams['returnCoDeliveryFeeWhenNoCartItems']);
     }
 
     /**
@@ -375,10 +395,13 @@ class ApiTest extends TestCase
         $order = $this->createMock(\Magento\Sales\Model\Order::class);
         $order->method('getIncrementId')->willReturn('TEST_ORDER_123');
         
-        $order->method('getBaseTaxAmount')->willReturn(0);
+        // A tax-only refund: the one item-less memo that still sends an
+        // (empty, whole-order) Returned cart.
+        $order->method('getBaseTaxAmount')->willReturn(5.0);
         $creditmemo->method('getOrder')->willReturn($order);
         $creditmemo->method('getAllItems')->willReturn([]);
         $creditmemo->method('getShippingAmount')->willReturn(0);
+        $creditmemo->method('getBaseGrandTotal')->willReturn(5.0);
 
         // Mock SOAP error
         $this->mockSoapClient->method('Returned')
@@ -531,10 +554,13 @@ class ApiTest extends TestCase
         $order = $this->createMock(\Magento\Sales\Model\Order::class);
         $order->method('getIncrementId')->willReturn('TEST_ORDER_123');
         
-        $order->method('getBaseTaxAmount')->willReturn(0);
+        // A tax-only refund: the one item-less memo that still sends an
+        // (empty, whole-order) Returned cart.
+        $order->method('getBaseTaxAmount')->willReturn(5.0);
         $creditmemo->method('getOrder')->willReturn($order);
         $creditmemo->method('getAllItems')->willReturn([]);
         $creditmemo->method('getShippingAmount')->willReturn(0);
+        $creditmemo->method('getBaseGrandTotal')->willReturn(5.0);
 
         // Mock SOAP error that occurs when returnCoDeliveryFeeWhenNoCartItems is missing
         $this->mockSoapClient->method('Returned')
@@ -2232,33 +2258,33 @@ class ApiTest extends TestCase
     }
 
     /**
-     * T4b: an adjustment-only credit memo the distributor resolves to ACTION_SKIP
-     * yields returnCart['skip'] = true → returnOrder returns true and never calls SOAP.
+     * T4b: an adjustment-only credit memo (no refunded item quantity, no
+     * shipping, not tax-only) sends nothing: returnOrder returns true, never
+     * calls Returned — an empty cart would be a full return — and records why
+     * on the memo for the refund observer's log line.
      */
-    public function testReturnOrderReturnsTrueWhenReturnCartSkipped()
+    public function testReturnOrderSendsNothingForAdjustmentOnlyMemo()
     {
         $this->configureEnabledWithCredentials();
 
-        // Fresh distributor stubbed to ACTION_SKIP, then rebuild the Api so this is the
-        // only distribute() rule (setUp registers a FULL_RETURN default that would win).
-        $this->refundDistributor = $this->createMock(RefundDistributor::class);
-        $this->refundDistributor->method('distribute')->willReturn([
-            'action'    => RefundDistributor::ACTION_SKIP,
-            'cartItems' => [],
-            'reason'    => 'adjustment rounds to zero',
-        ]);
-        $this->constructApi();
-
         $order = $this->createMock(\Magento\Sales\Model\Order::class);
         $order->method('getIncrementId')->willReturn('ADJ_ONLY');
-        $order->method('getBaseTaxAmount')->willReturn(0.0); // not a tax-only refund
+        $order->method('getBaseTaxAmount')->willReturn(7.40); // memo total 10 is not the tax
         $order->method('getBaseShippingAmount')->willReturn(0);
+
+        $unrefunded = $this->createMock(\Magento\Sales\Model\Order\Creditmemo\Item::class);
+        $unrefunded->method('getQty')->willReturn(0);
 
         $creditmemo = $this->createMock(\Magento\Sales\Model\Order\Creditmemo::class);
         $creditmemo->method('getOrder')->willReturn($order);
-        $creditmemo->method('getAllItems')->willReturn([]);
+        $creditmemo->method('getAllItems')->willReturn([$unrefunded]);
         $creditmemo->method('getShippingAmount')->willReturn(0);
-        $creditmemo->method('getBaseGrandTotal')->willReturn(3.00);
+        $creditmemo->method('getBaseGrandTotal')->willReturn(10.00);
+        $creditmemo->method('getBaseAdjustmentPositive')->willReturn(10.00);
+        $creditmemo->expects($this->once())->method('setData')->with(
+            \Taxcloud\Magento2\Model\Gateway\RequestBuilder::RETURN_SKIPPED_KEY,
+            $this->stringContains('adjustment refund 10.00')
+        );
 
         // No SOAP call at all on the skip path.
         $this->mockSoapClient->expects($this->never())->method('Returned');

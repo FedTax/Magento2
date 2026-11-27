@@ -29,13 +29,53 @@ kept that money and you owe tax on it if it was taxed.
 **The [Colorado Retail Delivery Fee](colorado-retail-delivery-fee.md)**, on
 full returns only. A credit memo that returns everything refunds the fee and
 removes it from what is remitted; a partial return leaves the fee in place —
-the delivery happened, so under Colorado's rules the fee stands.
+the delivery happened, so under Colorado's rules the fee stands. If you return
+the items over several credit memos, the fee comes back with the last item. If
+every item has been refunded and the fee has not, a further credit memo with no
+items refunds it, and only the fee is reported for it.
+
+## Adjustments
+
+The credit memo's **Adjustment Refund** and **Adjustment Fee** are never
+reported to TaxCloud. Magento refunds no tax on an adjustment, so TaxCloud does
+not return any tax for it either.
+
+- **A credit memo with only an Adjustment Refund** — every item quantity at 0,
+  no shipping — sends nothing to TaxCloud. Your customer gets the money; the
+  sale stays filed as it was.
+- **A credit memo with items or shipping and an adjustment** reports the items
+  and shipping only. The adjustment changes what the customer gets back, not
+  what is reported.
+
+To return tax on part of an order, refund the items or the shipping it was
+charged on, not an adjustment.
+
+## Refunding only the tax
+
+There is one exception: a credit memo with no items and no shipping whose total
+equals the order's tax. The extension reads it as "refund the tax, keep the
+sale" — for example, a customer who sends an exemption certificate after
+ordering. TaxCloud returns the whole order, and the order is then filed again
+as an exempt sale under the order number with `-exempt` added, so the sale is
+still counted but no tax is owed on it.
+
+To do this, open the credit memo, set every item quantity and the shipping
+refund to 0, and enter the order's tax amount as the **Adjustment Refund**. See
+[How an order becomes exempt](how-an-order-becomes-exempt.md).
+
+!!! warning "Watch for an adjustment that equals the tax"
+    An Adjustment Refund that happens to equal the order's tax, with no items or
+    shipping refunded, is treated as a tax refund, even if you meant it as a
+    goodwill credit. Add a cent or refund an item instead if that is not what you
+    want.
 
 ## Checking it worked
 
 Compare the credit memo in Magento against the transaction in your TaxCloud
-dashboard. The amounts should match exactly. Percentages may look slightly
-different because of rounding; the amounts should not.
+dashboard. The refunded items and shipping, and the tax on them, should match
+exactly. Percentages may look slightly different because of rounding; the
+amounts should not. The credit memo's total in Magento also includes any
+adjustment, which TaxCloud does not see — see [Adjustments](#adjustments).
 
 If the reversal failed it is in [the log](logs.md). A failed reversal does not
 block the refund — your customer gets their money — but TaxCloud still shows the

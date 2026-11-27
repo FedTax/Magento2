@@ -161,6 +161,11 @@ cannot be refunded under V3 REST, or vice versa. See
 
 **Was the order ever captured?** Nothing to reverse if it was not.
 
+**Was it an adjustment-only credit memo?** A credit memo that refunds only an
+**Adjustment Refund**, with no items or shipping, sends nothing to TaxCloud —
+Magento refunded no tax on it. The log says `nothing to report to TaxCloud` for
+that order. See [Refunds](refunds.md#adjustments).
+
 ## An exempt customer was charged tax
 
 Work through the checklist in
