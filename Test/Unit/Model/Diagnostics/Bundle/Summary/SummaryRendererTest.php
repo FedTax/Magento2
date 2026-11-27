@@ -381,4 +381,87 @@ class SummaryRendererTest extends TestCase
         $sections['logs']['taxcloud_log']['mtime_unix'] = strtotime('2026-09-14T09:00:00Z');
         $this->assertStringNotContainsString('Nothing has been written', $this->render($sections));
     }
+
+    // ─── Line tax checks ─────────────────────────────────────────────────────
+
+    private function findings(string $summary): string
+    {
+        return substr($summary, (int) strpos($summary, '## Other findings'));
+    }
+
+    private function orderWithChecks(array $checks, array $applied = ['rates' => [], 'items' => []], string $outcome = ''): array
+    {
+        $sections = $this->healthySections();
+        $sections['order'] = [
+            'increment_id' => '2000543282', 'store' => ['code' => 'us_en'], 'customer' => ['is_guest' => true],
+            'taxcloud' => ['taxcloud_outcome' => $outcome, 'tax_source' => ['determination' => 'taxcloud', 'reason' => 'x']],
+            'items' => ['lines' => []], 'invoices' => [], 'credit_memos' => [], 'shipments' => [],
+            'line_tax_checks' => $checks + ['rate_ceiling_percent' => 16.0, 'has_fixed_product_tax' => false],
+            'magento_applied_taxes' => $applied,
+        ];
+        $sections['logs']['order_correlation'] = ['correlated_records' => 1];
+
+        return $sections;
+    }
+
+    public function testACleanOrderPassesTheLineTaxChecksSilently()
+    {
+        $summary = $this->render($this->orderWithChecks([
+            'rate_outliers' => [],
+            'totals' => ['lines_tax' => 5.36, 'shipping_tax' => 0.5, 'order_tax' => 5.86, 'difference' => 0.0,
+                'matches' => true],
+        ]), ['order_increment_id' => '2000543282']);
+
+        $this->assertStringContainsString(
+            'Line tax checks: no line above 16% · lines 5.36 + shipping 0.50 = order tax 5.86 · no Magento applied-tax records',
+            $summary
+        );
+        $this->assertStringNotContainsString('Line tax on this order', $this->findings($summary));
+        $this->assertStringNotContainsString('is not its lines', $this->findings($summary));
+    }
+
+    public function testRateOutliersAndAMismatchAreFlagged()
+    {
+        $summary = $this->render($this->orderWithChecks([
+            'rate_outliers' => [
+                ['item_id' => 1, 'sku' => 'olg001-frntot', 'tax' => 8.03, 'basis' => 27.3, 'effective_rate_percent' => 29.41],
+            ],
+            'totals' => ['lines_tax' => 5.36, 'shipping_tax' => 0.0, 'order_tax' => 16.06, 'difference' => 10.7,
+                'matches' => false],
+        ]), ['order_increment_id' => '2000543282']);
+
+        $this->assertStringContainsString('**1 line(s) above 16%**: `olg001-frntot` 8.03 on 27.3 (29.41%)', $summary);
+        $this->assertStringContainsString('**lines 5.36 + shipping 0.00 ≠ order tax 16.06** (difference 10.70)', $summary);
+        $findings = $this->findings($summary);
+        $this->assertStringContainsString('Line tax on this order is above 16% of the line', $findings);
+        $this->assertStringContainsString('This order\'s tax (16.06) is not its lines\' tax (5.36)', $findings);
+    }
+
+    public function testMagentoAppliedTaxRecordsAreFlaggedUnlessARuleSkippedTaxcloud()
+    {
+        $applied = ['rates' => [['code' => 'US-WA-Rate', 'percent' => 6.5]], 'items' => []];
+        $checks = ['rate_outliers' => [], 'totals' => []];
+
+        $flagged = $this->render($this->orderWithChecks($checks, $applied), ['order_increment_id' => '2000543282']);
+        $this->assertStringContainsString('**1 Magento applied-tax record(s)**: US-WA-Rate 6.5%', $flagged);
+        $this->assertStringContainsString(
+            'Magento\'s own tax rules recorded applied tax rates on this order',
+            $this->findings($flagged)
+        );
+
+        $skipped = $this->render($this->orderWithChecks($checks, $applied, 'skip'), ['order_increment_id' => '2000543282']);
+        $this->assertStringNotContainsString('Magento\'s own tax rules recorded', $this->findings($skipped));
+    }
+
+    public function testTotalsAreNotComparedForFixedProductTax()
+    {
+        $summary = $this->render($this->orderWithChecks([
+            'rate_outliers' => [],
+            'has_fixed_product_tax' => true,
+            'totals' => ['lines_tax' => 1, 'shipping_tax' => 0, 'order_tax' => 2, 'difference' => 1, 'matches' => false],
+        ]), ['order_increment_id' => '2000543282']);
+
+        $this->assertStringContainsString('totals not compared (Fixed Product Tax)', $summary);
+        $this->assertStringNotContainsString('is not its lines', $this->findings($summary));
+    }
 }

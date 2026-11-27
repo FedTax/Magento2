@@ -106,6 +106,30 @@ on, a failed lookup silently produces Magento's own rate instead of TaxCloud's.
 The number looks plausible and is not TaxCloud's. Check the log. (An exempt
 customer's order is the exception: a failed lookup charges it no tax.)
 
+## The tax on one line is two or three times too high
+
+A line showing a tax percentage no real rate has — 20%, 29% — while other lines
+in the same order look right. The log marks it: a critical
+`line tax above 16% of the line` entry for the cart, or `order tax … does not
+equal its lines' tax` when the order was placed. See
+[Reading the log](logs.md#what-to-look-for).
+
+1. **Look at the source in that entry.** `magento_fallback` means TaxCloud
+   failed and Magento's own tax rates priced the cart. Two or three Magento tax
+   rules covering the same address add up, so check *Stores → Tax Rules* for
+   overlapping rules on that destination.
+2. **Compare with TaxCloud's record of the cart.** If TaxCloud has the right
+   tax and Magento shows more, the extra did not come from TaxCloud.
+3. **Look for the two warnings that point at another extension**
+   (`shared a tax calculation label`, `no TaxCloud tax was written`), which
+   name the lines involved.
+4. Send support a [diagnostics file](diagnostics.md) created from the order,
+   with **Logging** on `Enable - Basic` or higher when the order was placed. Its
+   summary repeats these checks and lists any tax rates Magento's own rules
+   recorded on the order.
+
+Orders already placed keep the tax they were charged.
+
 ## Percentages differ slightly from TaxCloud's dashboard
 
 Normal — rounding. The **amounts** should match exactly. If the amounts differ,

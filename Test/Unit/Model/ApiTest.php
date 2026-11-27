@@ -1578,6 +1578,54 @@ class ApiTest extends TestCase
     }
 
     /**
+     * The collector labels its line-tax log lines with where the amounts came
+     * from: a live lookup marks the quote `live`, a cache hit `cache`.
+     */
+    public function testLookupTaxesMarksTheQuoteWithItsSource()
+    {
+        $this->configureBaseLookupScopeConfig('3600');
+        $this->productTicService->method('getProductTic')->willReturn('00000');
+        $this->setUpPassThroughDataObject();
+
+        $store = [];
+        $this->cacheType->method('load')->willReturnCallback(static function ($key) use (&$store) {
+            return $store[$key] ?? false;
+        });
+        $this->cacheType->method('save')->willReturnCallback(static function ($data, $key) use (&$store) {
+            $store[$key] = $data;
+            return true;
+        });
+        $this->serializer->method('serialize')->willReturnCallback('json_encode');
+        $this->serializer->method('unserialize')->willReturnCallback(static function ($raw) {
+            return json_decode($raw, true);
+        });
+
+        $fixture = json_decode(file_get_contents(__DIR__ . '/../fixtures/lookup_single_item_taxable.json'));
+        $this->mockSoapClient->expects($this->once())->method('lookup')->willReturn($fixture);
+        $this->useRealCartItemResponseHandler();
+
+        $marks = [];
+        $record = function ($quote) use (&$marks) {
+            $quote->method('setData')->willReturnCallback(function ($key, $value = null) use (&$marks, $quote) {
+                if ($key === \Taxcloud\Magento2\Model\LineTax\LookupSource::QUOTE_KEY) {
+                    $marks[] = $value;
+                }
+                return $quote;
+            });
+        };
+
+        [$assignment, $quote, $itemsByType] = $this->buildBasicSingleItemLookupContext('NY', '10001');
+        $record($quote);
+        $this->api->lookupTaxes($itemsByType, $assignment, $quote);
+
+        [$assignment, $quote, $itemsByType] = $this->buildBasicSingleItemLookupContext('NY', '10001');
+        $record($quote);
+        $this->api->lookupTaxes($itemsByType, $assignment, $quote);
+
+        $this->assertSame(['live', 'cache'], $marks);
+    }
+
+    /**
      * Section 1.2: TaxCloud documents both "OK" and "Informational" as valid
      * success ResponseTypes — see Api::lookupTaxes() at the
      * `ResponseType == 'OK' || ResponseType == 'Informational'` guard. Only the
@@ -4172,7 +4220,8 @@ class ApiTest extends TestCase
             function ($params) use (&$sentZips, &$calls10001, $failSecondAt10001) {
                 $zip = $params['destination']['Zip5'];
                 $sentZips[] = $zip;
-                if ($zip === '10001' && ++$calls10001 === 2 && $failSecondAt10001) {
+                // Every 10001 lookup after the first fails, retries included.
+                if ($zip === '10001' && ++$calls10001 >= 2 && $failSecondAt10001) {
                     throw new \SoapFault('SOAP-ERROR', 'Service unavailable');
                 }
                 return $this->buildBareLookupResponse($zip === '10001' ? 1.11 : 2.22);
@@ -4230,6 +4279,29 @@ class ApiTest extends TestCase
         $third = $this->api->lookupTaxes($itemsByType, $at10001, $quote);
 
         $this->assertSame(1.11, $third[Api::ITEM_TYPE_PRODUCT]['item-1']);
+    }
+
+    /**
+     * The cached answer charged after a failed fresh lookup is marked as
+     * coming from the cache, so the line tax summary names its real source.
+     */
+    public function testFailedRelookupMarksTheAnswerAsCached()
+    {
+        $sentZips = [];
+        [$quote, $at10001, $at94101, $itemsByType] = $this->buildOneCartTwoDestinations($sentZips, true);
+        $marks = [];
+        $quote->method('setData')->willReturnCallback(function ($key, $value = null) use (&$marks, $quote) {
+            if ($key === \Taxcloud\Magento2\Model\LineTax\LookupSource::QUOTE_KEY) {
+                $marks[] = $value;
+            }
+            return $quote;
+        });
+
+        $this->api->lookupTaxes($itemsByType, $at10001, $quote);
+        $this->api->lookupTaxes($itemsByType, $at94101, $quote);
+        $this->api->lookupTaxes($itemsByType, $at10001, $quote);
+
+        $this->assertSame('cache', end($marks));
     }
 
     /**

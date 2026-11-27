@@ -343,6 +343,7 @@
     <arguments>
       <argument name="tclogger" xsi:type="object">Taxcloud\Magento2\Model\Logging\GatewayLogger</argument>
       <argument name="skipResolver" xsi:type="object">Taxcloud\Magento2\Model\OrderRule\QuoteSkipResolver</argument>
+      <argument name="lineTaxInspector" xsi:type="object">Taxcloud\Magento2\Model\LineTax\LineTaxInspector</argument>
     </arguments>
   </type>
   <type name="Taxcloud\Magento2\Observer\Sales\Address">

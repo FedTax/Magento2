@@ -25,6 +25,7 @@ use Taxcloud\Magento2\Model\Config\Source\ApiType;
 use Taxcloud\Magento2\Model\Config\TaxcloudConfig;
 use Taxcloud\Magento2\Model\Event\GatewayEventDispatcher;
 use Taxcloud\Magento2\Model\Fallback\MagentoTaxFallback;
+use Taxcloud\Magento2\Model\LineTax\LookupSource;
 use Taxcloud\Magento2\Model\Gateway\RequestBuilder;
 use Taxcloud\Magento2\Model\Gateway\ResponseMapper;
 use Taxcloud\Magento2\Model\Gateway\RetryPolicy;
@@ -420,6 +421,7 @@ class Api implements GatewayInterface
             // so a cached answer is only applied while it is that Lookup.
             if ($this->resultCache->isLatestLookup($params, $storeId)) {
                 $this->tclogger->info('Using Cache');
+                $quote->setData(LookupSource::QUOTE_KEY, LookupSource::CACHE);
                 return $cacheResult;
             }
             $this->tclogger->info(
@@ -433,7 +435,10 @@ class Api implements GatewayInterface
 
         if (!$client) {
             $this->tclogger->error('Error encountered during lookupTaxes: Cannot get SoapClient');
-            return $staleCacheResult ?? $result;
+            if ($staleCacheResult !== null) {
+                return $this->useStaleCacheResult($staleCacheResult, $quote);
+            }
+            return $result;
         }
 
         // Call the TaxCloud web service
@@ -450,7 +455,7 @@ class Api implements GatewayInterface
             $this->logSoapTrace($client, 'lookupTaxes', $storeId);
 
             if ($staleCacheResult !== null) {
-                return $this->useStaleCacheResult($staleCacheResult);
+                return $this->useStaleCacheResult($staleCacheResult, $quote);
             }
 
             return $this->lookupFallback(
@@ -502,6 +507,7 @@ class Api implements GatewayInterface
             );
             $this->resultCache->saveLookup($params, $result, $indexedItems, $storeId);
             $this->resultCache->markLatestLookup($params, $storeId);
+            $quote->setData(LookupSource::QUOTE_KEY, LookupSource::LIVE);
 
             return $result;
         } else {
@@ -512,7 +518,7 @@ class Api implements GatewayInterface
             $this->tclogger->debug($this->toLogJson($lookupResult));
 
             if ($staleCacheResult !== null) {
-                return $this->useStaleCacheResult($staleCacheResult);
+                return $this->useStaleCacheResult($staleCacheResult, $quote);
             }
 
             return $this->lookupFallback(
@@ -534,10 +540,12 @@ class Api implements GatewayInterface
      * Lookup for this cart, which the warning makes visible.
      *
      * @param array $cached
+     * @param \Magento\Quote\Model\Quote $quote
      * @return array
      */
-    private function useStaleCacheResult(array $cached)
+    private function useStaleCacheResult(array $cached, $quote)
     {
+        $quote->setData(LookupSource::QUOTE_KEY, LookupSource::CACHE);
         $this->tclogger->warning(
             'TaxCloud lookup failed; using the cached answer for this cart, '
             . 'which may not be the lookup TaxCloud files at capture'

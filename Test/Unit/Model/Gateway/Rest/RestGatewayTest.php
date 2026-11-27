@@ -630,6 +630,71 @@ class RestGatewayTest extends TestCase
         $gateway->lookupTaxes($itemsByType, $assignment, $quote);
     }
 
+    /**
+     * Captures the lookup source the gateway records on the quote.
+     */
+    private function recordSource($quote): \ArrayObject
+    {
+        $marks = new \ArrayObject();
+        $quote->method('setData')->willReturnCallback(function ($key, $value = null) use ($marks, $quote) {
+            if ($key === \Taxcloud\Magento2\Model\LineTax\LookupSource::QUOTE_KEY) {
+                $marks[] = $value;
+            }
+            return $quote;
+        });
+
+        return $marks;
+    }
+
+    public function testLiveLookupMarksTheQuoteLive()
+    {
+        $gateway = $this->gateway();
+        $this->stubLookupBuilders([['index' => 0]], [0 => 'code-a']);
+        $this->resultCache->method('getLookup')->willReturn(false);
+        $this->restClient->method('request')->willReturn($this->cartResponse([
+            ['index' => 0, 'itemId' => 'sku-1', 'tax' => ['amount' => 3.83]],
+        ]));
+
+        [$itemsByType, $assignment, $quote] = $this->lookupInputs();
+        $marks = $this->recordSource($quote);
+        $gateway->lookupTaxes($itemsByType, $assignment, $quote);
+
+        $this->assertSame(['live'], $marks->getArrayCopy());
+    }
+
+    public function testCacheHitMarksTheQuoteCache()
+    {
+        $gateway = $this->gateway();
+        $this->stubLookupBuilders();
+        $this->resultCache->method('getLookup')
+            ->willReturn([Api::ITEM_TYPE_PRODUCT => ['code-a' => 9.99], Api::ITEM_TYPE_SHIPPING => 1.0]);
+
+        [$itemsByType, $assignment, $quote] = $this->lookupInputs();
+        $marks = $this->recordSource($quote);
+        $gateway->lookupTaxes($itemsByType, $assignment, $quote);
+
+        $this->assertSame(['cache'], $marks->getArrayCopy());
+    }
+
+    /**
+     * A failed lookup without fallback records nothing: the collector reports
+     * the source as `none`.
+     */
+    public function testFailedLookupWithoutFallbackRecordsNoSource()
+    {
+        $gateway = $this->gateway();
+        $this->stubLookupBuilders();
+        $this->resultCache->method('getLookup')->willReturn(false);
+        $this->restClient->method('request')->willThrowException(new RestTransportException('Operation timed out'));
+        $this->config->method('isFallbackToMagentoEnabled')->willReturn(false);
+
+        [$itemsByType, $assignment, $quote] = $this->lookupInputs();
+        $marks = $this->recordSource($quote);
+        $gateway->lookupTaxes($itemsByType, $assignment, $quote);
+
+        $this->assertSame([], $marks->getArrayCopy());
+    }
+
     public function testLookupFailureFallsBackWhenEnabled()
     {
         $gateway = $this->gateway();

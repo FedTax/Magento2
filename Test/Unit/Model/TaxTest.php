@@ -601,13 +601,20 @@ class TaxTest extends TestCase
             ->method('addBaseTotalAmount')
             ->with('tax', 5.00);
 
-        // Mock logger to verify defensive safeguard message
-        $this->tclogger->expects($this->once())
-            ->method('info')
-            ->with($this->stringContains('Product tax missing from totals'));
+        // Capture info lines: the per-pass line-tax summary is logged too.
+        $infos = [];
+        $this->tclogger->method('info')->willReturnCallback(function ($message) use (&$infos) {
+            $infos[] = (string) $message;
+        });
 
         // Call collect
         $this->tax->collect($quote, $shippingAssignment, $total);
+
+        $safeguard = array_values(array_filter(
+            $infos,
+            static fn (string $m) => str_contains($m, 'Product tax missing from totals')
+        ));
+        $this->assertCount(1, $safeguard);
     }
 
     /**
@@ -1358,5 +1365,377 @@ class TaxTest extends TestCase
 
         // No DivisionByZeroError must escape
         $this->tax->collect($quote, $shippingAssignment, $total);
+    }
+
+    // ─── Line-tax integrity: labels, unwritten lines, rate checks ────────────
+
+    /**
+     * A data-backed quote item: labels and tax amounts set on it stick.
+     */
+    private function dataItem(?string $label, string $sku, float $price, float $qty = 1, ?int $itemId = null)
+    {
+        $product = $this->getMockBuilder(Dbl\ProductDouble::class)->onlyMethods(['getTaxClassId'])->getMock();
+        $product->method('getTaxClassId')->willReturn('2');
+
+        $item = new Dbl\QuoteItemDataDouble();
+        $item->setData([
+            'product' => $product,
+            'sku' => $sku,
+            'qty' => $qty,
+            'price' => $price,
+            'base_price' => $price,
+            'row_total' => $price * $qty,
+            'base_row_total' => $price * $qty,
+            'item_id' => $itemId,
+        ]);
+        if ($label !== null) {
+            $item->setData('tax_calculation_item_id', $label);
+        }
+
+        return $item;
+    }
+
+    /**
+     * itemsByType as core builds it: label => row total (qty 1), or
+     * label => [unit price, row total].
+     */
+    private function productDetails(array $rowTotalsByLabel): array
+    {
+        $details = [];
+        foreach ($rowTotalsByLabel as $label => $amounts) {
+            [$price, $rowTotal] = is_array($amounts) ? $amounts : [$amounts, $amounts];
+            [$taxDetail, $baseTaxDetail] = $this->createMockTaxDetails($price, $rowTotal);
+            $details[$label] = [Tax::KEY_ITEM => $taxDetail, Tax::KEY_BASE_ITEM => $baseTaxDetail];
+        }
+
+        return [Tax::ITEM_TYPE_PRODUCT => $details];
+    }
+
+    private function zeroTotal()
+    {
+        $total = $this->getMockBuilder(Dbl\TotalDouble::class)
+            ->onlyMethods(['getBaseTaxAmount', 'getTaxAmount'])
+            ->getMock();
+        $total->method('getTaxAmount')->willReturn(0);
+        $total->method('getBaseTaxAmount')->willReturn(0);
+
+        return $total;
+    }
+
+    /**
+     * Route the logger's levels into one list of [level, message].
+     */
+    private function captureLog(): \ArrayObject
+    {
+        $log = new \ArrayObject();
+        foreach (['info', 'warning', 'critical'] as $level) {
+            $this->tclogger->method($level)->willReturnCallback(function ($message) use ($log, $level) {
+                $log[] = [$level, (string) $message];
+            });
+        }
+
+        return $log;
+    }
+
+    private function messages(\ArrayObject $log, string $level): array
+    {
+        $out = [];
+        foreach ($log as [$l, $m]) {
+            if ($l === $level) {
+                $out[] = $m;
+            }
+        }
+
+        return $out;
+    }
+
+    /**
+     * A cloned item keeps its original's label (Quote\Item::__clone()). Before
+     * pricing, the clone gets an unused label, so each line receives its own
+     * looked-up tax instead of one of them never being written.
+     */
+    public function testSharedLabelIsReplacedSoEachLineGetsItsOwnTax()
+    {
+        $this->configureTaxCloudEnabled();
+        $log = $this->captureLog();
+
+        $original = $this->dataItem('sequence-1', 'olg001-frntot', 27.30, 1, 11);
+        $clone = $this->dataItem('sequence-1', 'olg001-butsco', 27.30, 1, 12);
+
+        $shippingAssignment = $this->createMock(ShippingAssignmentInterface::class);
+        $shippingAssignment->method('getItems')->willReturn([$original, $clone]);
+
+        // Core labels the details from the items as they are when
+        // getQuoteTaxDetails() runs — after the guard.
+        $labelsAtPricing = [];
+        $this->tax->method('clearValues')->willReturnSelf();
+        $this->tax->method('getQuoteTaxDetails')->willReturnCallback(
+            function () use (&$labelsAtPricing, $original, $clone) {
+                $labelsAtPricing = [$original->getTaxCalculationItemId(), $clone->getTaxCalculationItemId()];
+                return $this->createMock(\Magento\Tax\Api\Data\TaxDetailsInterface::class);
+            }
+        );
+        $this->tax->method('organizeItemTaxDetailsByType')
+            ->willReturn($this->productDetails(['sequence-1' => 27.30, 'sequence-2' => 27.30]));
+        $this->tax->method('processProductItems')->willReturnSelf();
+        $this->tax->method('processAppliedTaxes')->willReturnSelf();
+        $this->tax->method('includeExtraTax')->willReturn(false);
+        $this->setupTaxCloudApiMock(['sequence-1' => 2.68, 'sequence-2' => 2.69], 0);
+
+        $this->tax->collect($this->createMockQuote(), $shippingAssignment, $this->zeroTotal());
+
+        $this->assertSame(['sequence-1', 'sequence-2'], $labelsAtPricing);
+        $this->assertEqualsWithDelta(2.68, $original->getTaxAmount(), 0.0001);
+        $this->assertEqualsWithDelta(2.69, $clone->getTaxAmount(), 0.0001);
+
+        $warnings = $this->messages($log, 'warning');
+        $this->assertCount(1, $warnings);
+        $this->assertStringContainsString('shared a tax calculation label', $warnings[0]);
+        $this->assertStringContainsString('item 12 (olg001-butsco) had label sequence-1', $warnings[0]);
+    }
+
+    /**
+     * An item added after the subtotal collector labelled the cart has no
+     * label. It gets one no other item holds, silently.
+     */
+    public function testMissingLabelIsFilledWithAnUnusedOne()
+    {
+        $this->configureTaxCloudEnabled();
+        $log = $this->captureLog();
+
+        $a = $this->dataItem('sequence-1', 'A', 10);
+        $b = $this->dataItem('sequence-2', 'B', 10);
+        $gift = $this->dataItem(null, 'GIFT', 10);
+
+        $shippingAssignment = $this->createMock(ShippingAssignmentInterface::class);
+        $shippingAssignment->method('getItems')->willReturn([$a, $b, $gift]);
+        $this->setupParentMethodMocks(
+            $this->productDetails(['sequence-1' => 10, 'sequence-2' => 10, 'sequence-3' => 10])
+        );
+        $this->setupTaxCloudApiMock(['sequence-1' => 1, 'sequence-2' => 1, 'sequence-3' => 1], 0);
+
+        $this->tax->collect($this->createMockQuote(), $shippingAssignment, $this->zeroTotal());
+
+        $this->assertSame('sequence-3', $gift->getTaxCalculationItemId());
+        $this->assertSame('sequence-1', $a->getTaxCalculationItemId());
+        $this->assertSame('sequence-2', $b->getTaxCalculationItemId());
+        $this->assertSame([], $this->messages($log, 'warning'));
+    }
+
+    public function testUniqueLabelsAreLeftAlone()
+    {
+        $this->configureTaxCloudEnabled();
+        $log = $this->captureLog();
+
+        $a = $this->dataItem('sequence-4', 'A', 10);
+        $b = $this->dataItem('sequence-7', 'B', 10);
+
+        $shippingAssignment = $this->createMock(ShippingAssignmentInterface::class);
+        $shippingAssignment->method('getItems')->willReturn([$a, $b]);
+        $this->setupParentMethodMocks($this->productDetails(['sequence-4' => 10, 'sequence-7' => 10]));
+        $this->setupTaxCloudApiMock(['sequence-4' => 1, 'sequence-7' => 1], 0);
+
+        $this->tax->collect($this->createMockQuote(), $shippingAssignment, $this->zeroTotal());
+
+        $this->assertSame('sequence-4', $a->getTaxCalculationItemId());
+        $this->assertSame('sequence-7', $b->getTaxCalculationItemId());
+        $this->assertSame([], $this->messages($log, 'warning'));
+        $this->assertSame([], $this->messages($log, 'critical'));
+    }
+
+    /**
+     * A configurable child is never labelled by core; the guard leaves it be.
+     */
+    public function testConfigurableChildIsNotLabelled()
+    {
+        $this->configureTaxCloudEnabled();
+        $this->captureLog();
+
+        $parent = $this->dataItem('sequence-1', 'CONF', 20);
+        $child = $this->dataItem(null, 'CONF-RED', 0);
+        $child->setParentItem($parent);
+
+        $shippingAssignment = $this->createMock(ShippingAssignmentInterface::class);
+        $shippingAssignment->method('getItems')->willReturn([$parent, $child]);
+        $this->setupParentMethodMocks($this->productDetails(['sequence-1' => 20]));
+        $this->setupTaxCloudApiMock(['sequence-1' => 2], 0);
+
+        $this->tax->collect($this->createMockQuote(), $shippingAssignment, $this->zeroTotal());
+
+        $this->assertNull($child->getTaxCalculationItemId());
+    }
+
+    /**
+     * A top-level item missing from the tax details never gets the
+     * collector's write; that is reported, and its amounts are left alone.
+     */
+    public function testItemLeftWithoutTaxIsReported()
+    {
+        $this->configureTaxCloudEnabled();
+        $log = $this->captureLog();
+
+        $a = $this->dataItem('sequence-1', 'A', 10, 1, 21);
+        $b = $this->dataItem('sequence-2', 'B', 10, 1, 22);
+        $b->setData('tax_amount', 0.55);
+
+        $shippingAssignment = $this->createMock(ShippingAssignmentInterface::class);
+        $shippingAssignment->method('getItems')->willReturn([$a, $b]);
+        $this->setupParentMethodMocks($this->productDetails(['sequence-1' => 10]));
+        $this->setupTaxCloudApiMock(['sequence-1' => 1], 0);
+
+        $this->tax->collect($this->createMockQuote(), $shippingAssignment, $this->zeroTotal());
+
+        $warnings = $this->messages($log, 'warning');
+        $this->assertCount(1, $warnings);
+        $this->assertStringContainsString('no TaxCloud tax was written to item 22 (B)', $warnings[0]);
+        $this->assertEqualsWithDelta(0.55, $b->getTaxAmount(), 0.0001, 'amounts are never changed');
+    }
+
+    /**
+     * Order #2000543282's shape: two $27.30 lines at $8.03 and one at $2.68.
+     * The two tripled lines are reported as critical with the source and the
+     * whole table; the amounts are kept.
+     */
+    public function testLineTaxedThreeTimesOverIsReportedCritical()
+    {
+        $this->configureTaxCloudEnabled();
+        $log = $this->captureLog();
+
+        $items = [
+            $this->dataItem('sequence-1', 'olg001-frntot', 27.30),
+            $this->dataItem('sequence-2', 'olg001-butsco', 27.30),
+            $this->dataItem('sequence-3', 'olg001-blkft', 27.30),
+        ];
+        $shippingAssignment = $this->createMock(ShippingAssignmentInterface::class);
+        $shippingAssignment->method('getItems')->willReturn($items);
+        $this->setupParentMethodMocks(
+            $this->productDetails(['sequence-1' => 27.30, 'sequence-2' => 27.30, 'sequence-3' => 27.30])
+        );
+        $this->setupTaxCloudApiMock(['sequence-1' => 8.03, 'sequence-2' => 8.03, 'sequence-3' => 2.68], 0);
+
+        $quote = $this->createMockQuote();
+        $quote->method('getId')->willReturn(555);
+        $quote->method('getData')->willReturnCallback(
+            fn ($key = '') => $key === \Taxcloud\Magento2\Model\LineTax\LookupSource::QUOTE_KEY ? 'cache' : null
+        );
+
+        $this->tax->collect($quote, $shippingAssignment, $this->zeroTotal());
+
+        $critical = $this->messages($log, 'critical');
+        $this->assertCount(1, $critical);
+        $this->assertStringContainsString('Quote 555: line tax above 16% of the line', $critical[0]);
+        $this->assertStringContainsString('sequence-1 olg001-frntot taxed 8.03 on 27.30 (29.41%)', $critical[0]);
+        $this->assertStringContainsString('sequence-2 olg001-butsco taxed 8.03 on 27.30 (29.41%)', $critical[0]);
+        $this->assertStringNotContainsString('olg001-blkft taxed', $critical[0]);
+        $this->assertStringContainsString('Source: cache', $critical[0]);
+        $this->assertStringContainsString('sequence-3 olg001-blkft 27.30 x 1 = 2.68', $critical[0]);
+        $this->assertEqualsWithDelta(8.03, $items[0]->getTaxAmount(), 0.0001, 'amounts are never changed');
+    }
+
+    /**
+     * @dataProvider plausibleLineTaxProvider
+     */
+    #[DataProvider('plausibleLineTaxProvider')]
+    public function testOrdinaryRatesAreNotReported(float $price, float $tax, float $discount)
+    {
+        $this->configureTaxCloudEnabled();
+        $log = $this->captureLog();
+
+        $item = $this->dataItem('sequence-1', 'A', $price);
+        $item->setData('discount_amount', $discount);
+        $shippingAssignment = $this->createMock(ShippingAssignmentInterface::class);
+        $shippingAssignment->method('getItems')->willReturn([$item]);
+        $this->setupParentMethodMocks($this->productDetails(['sequence-1' => $price]));
+        $this->setupTaxCloudApiMock(['sequence-1' => $tax], 0);
+
+        $this->tax->collect($this->createMockQuote(), $shippingAssignment, $this->zeroTotal());
+
+        $this->assertSame([], $this->messages($log, 'critical'));
+    }
+
+    public static function plausibleLineTaxProvider(): array
+    {
+        return [
+            'WA 9.82%' => [27.30, 2.68, 0.0],
+            'exactly 16%' => [100.00, 16.00, 0.0],
+            'one cent on a nickel' => [0.05, 0.01, 0.0],
+            'rate on the discounted price' => [100.00, 4.00, 50.00],
+            'Quebec GST+QST' => [100.00, 14.98, 0.0],
+        ];
+    }
+
+    /**
+     * Tax on a line whose discount takes it to zero is reported as such.
+     */
+    public function testTaxOnAFreeLineIsReported()
+    {
+        $this->configureTaxCloudEnabled();
+        $log = $this->captureLog();
+
+        $item = $this->dataItem('sequence-1', 'FREE', 10);
+        $item->setData('discount_amount', 10);
+        $shippingAssignment = $this->createMock(ShippingAssignmentInterface::class);
+        $shippingAssignment->method('getItems')->willReturn([$item]);
+        $this->setupParentMethodMocks($this->productDetails(['sequence-1' => 10]));
+        $this->setupTaxCloudApiMock(['sequence-1' => 0.98], 0);
+
+        $this->tax->collect($this->createMockQuote(), $shippingAssignment, $this->zeroTotal());
+
+        $critical = $this->messages($log, 'critical');
+        $this->assertCount(1, $critical);
+        $this->assertStringContainsString('FREE taxed 0.98 on 0.00 (no taxable amount)', $critical[0]);
+    }
+
+    /**
+     * One info line per pass names each line and the source, under Basic
+     * logging; nothing about the customer or the address.
+     */
+    public function testEachPassLogsOneLineTaxSummaryWithItsSource()
+    {
+        $this->configureTaxCloudEnabled();
+        $log = $this->captureLog();
+
+        $items = [$this->dataItem('sequence-1', 'A', 27.30), $this->dataItem('sequence-2', 'B', 10, 2)];
+        $shippingAssignment = $this->createMock(ShippingAssignmentInterface::class);
+        $shippingAssignment->method('getItems')->willReturn($items);
+        $this->setupParentMethodMocks($this->productDetails(['sequence-1' => 27.30, 'sequence-2' => [10, 20]]));
+        $this->setupTaxCloudApiMock(['sequence-1' => 2.68, 'sequence-2' => 1.96], 0.5);
+
+        $quote = $this->createMockQuote();
+        $quote->method('getData')->willReturnCallback(
+            fn ($key = '') => $key === \Taxcloud\Magento2\Model\LineTax\LookupSource::QUOTE_KEY ? 'live' : null
+        );
+        // The previous pass's mark is cleared before the lookup.
+        $quote->expects($this->once())->method('unsetData')
+            ->with(\Taxcloud\Magento2\Model\LineTax\LookupSource::QUOTE_KEY);
+
+        $this->tax->collect($quote, $shippingAssignment, $this->zeroTotal());
+
+        $summaries = array_values(array_filter(
+            $this->messages($log, 'info'),
+            static fn (string $m) => str_starts_with($m, 'Line tax')
+        ));
+        $this->assertSame(
+            ['Line tax (source: live): sequence-1 A 27.30 x 1 = 2.68; sequence-2 B 10.00 x 2 = 1.96; shipping 0.50'],
+            $summaries
+        );
+    }
+
+    public function testSummarySaysNoneWhenNothingRecordedASource()
+    {
+        $this->configureTaxCloudEnabled();
+        $log = $this->captureLog();
+
+        $shippingAssignment = $this->createMock(ShippingAssignmentInterface::class);
+        $shippingAssignment->method('getItems')->willReturn([$this->dataItem('sequence-1', 'A', 10)]);
+        $this->setupParentMethodMocks($this->productDetails(['sequence-1' => 10]));
+        $this->setupTaxCloudApiMock(['sequence-1' => 0], 0);
+
+        $this->tax->collect($this->createMockQuote(), $shippingAssignment, $this->zeroTotal());
+
+        $this->assertContains(
+            'Line tax (source: none): sequence-1 A 10.00 x 1 = 0.00; shipping 0.00',
+            $this->messages($log, 'info')
+        );
     }
 }

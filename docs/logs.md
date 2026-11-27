@@ -120,6 +120,49 @@ another address since, so it was calculated again to keep what TaxCloud reports
 the same as what the customer pays. If that calculation fails, a warning says
 the cached answer was used anyway.
 
+**What tax did each line get?** Every time a cart is priced, one line lists each
+product with its price, quantity and tax, then the shipping tax, and says where
+the figures came from:
+
+```
+Line tax (source: cache): sequence-1 olg001-35519-blkft 27.30 x 1 = 2.68; shipping 0.00
+```
+
+`sequence-1` is the cart line's position label for that pricing. The source is
+`live` (TaxCloud just answered), `cache` (TaxCloud's earlier answer for the same
+cart was reused), `magento_fallback` (TaxCloud failed and Magento's own rates
+were used) or `none` (no tax was looked up, for example because the address was
+not complete yet). A cart is priced several times during checkout, so expect
+several of these lines per order.
+
+**Did a line get tax no rate explains?** A line taxed at more than 16% of its
+price after discount is logged as critical, naming the line, its effective rate,
+where the tax came from, and every line of the cart:
+
+```
+Quote 4512: line tax above 16% of the line, which no sales tax rate explains: sequence-1 olg001-35519-frntot taxed 8.03 on 27.30 (29.41%). Source: cache. All lines: …
+```
+
+No sales tax rate in the US or Canada is that high, so treat it as a fault and
+see [The tax on one line is two or three times too high](common-problems.md#the-tax-on-one-line-is-two-or-three-times-too-high).
+The tax is left as calculated; the line only reports it.
+
+**Does an order's tax add up?** When an order is placed, its tax is checked
+against its lines' tax plus shipping tax. A difference is logged as critical:
+`Order 100000123 (quote 4512): order tax 16.06 does not equal its lines' tax 5.36
+plus shipping tax 0.00 (difference 10.70)`. Orders with Fixed Product Tax are
+not checked.
+
+**Two warnings that point at another extension.** `cart items shared a tax
+calculation label` means two cart lines arrived carrying the same internal
+label, usually because one was copied from the other (Magento does this when
+merging a guest cart into a customer's cart; some extensions do it too). The
+extension gives the copy a label of its own so each line still gets its own
+tax, and names both lines. `no TaxCloud tax was written to item …` means a cart
+line was left out of the tax calculation and kept whatever tax it already had.
+Either one appearing often is worth reporting to support with a
+[diagnostics file](diagnostics.md).
+
 ## Sending a log to support
 
 You do not need to send the log file by hand. A

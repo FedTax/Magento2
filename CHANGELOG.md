@@ -40,6 +40,20 @@ A bugfix release. Run `bin/magento setup:upgrade` after updating, and in product
 
   Orders already reported are not corrected by updating.
 
+- **Two cart lines carrying the same internal label could share one line's tax.**
+  - Magento labels each cart line while pricing it and works out tax per label. A line copied from another keeps the original's label: Magento copies lines when it merges a guest cart into a customer's saved cart, and some extensions do too. A line added part-way through pricing could also be given a label another line already had.
+  - Two lines with one label were priced as one. TaxCloud was asked about only one of them, and the other kept whatever tax it already carried.
+  - Every line now gets a label of its own before it is priced, so each one gets its own tax, on both V1 SOAP and V3 REST. When two lines arrived sharing a label, the log names them.
+
+### Added
+
+- **Line tax checks in the log.** Each time a cart is priced, one line at Basic logging lists every product's price, quantity and tax, the shipping tax, and where the figures came from: a live TaxCloud answer, the cached answer, Magento's fallback rates, or no lookup.
+- **Tax no rate explains is logged as critical.** A line taxed above 16% of its price after discount is logged with its effective rate, the source of the tax and every line of the cart. When an order is placed, an order whose tax is not its lines' tax plus shipping tax is logged too. Both only report: no amount is changed.
+- **A cart line left out of the tax calculation is logged as a warning**, naming the line.
+- **The order diagnostics file shows how the order's tax adds up:** each line's effective rate, lines above 16%, whether the lines and shipping match the order's tax, and any tax rates Magento's own tax rules recorded on the order. The summary flags each of these.
+
+These checks are there to find the cause of orders reported with one or two lines taxed two or three times over. They do not change the tax on orders already placed.
+
 ### Changed
 
 - **The adjustment distributor is removed.** `Taxcloud\Magento2\Model\RefundDistributor` is deleted and `Taxcloud\Magento2\Model\Gateway\RequestBuilder`'s constructor no longer takes it. Stores in production mode must run `bin/magento setup:di:compile` after updating; custom code constructing `RequestBuilder` directly needs the argument removed.
@@ -61,6 +75,10 @@ A bugfix release. Run `bin/magento setup:upgrade` after updating, and in product
 
 - Unit tests for using a cached answer only while it is the cart's last calculation, keeping the cached answer when the new calculation fails, recording the calculated address on the cart and the order, and reporting an order at that address or its verified address, on V1 SOAP and V3 REST.
 - An integration test that runs the checkout sequence behind the field case on V1 SOAP (full address, cart-page estimate, full address again from the cache, order placed) and checks that the calculation TaxCloud reports is the one charged; and one that places a V3 REST order and checks it is reported at the address its cart was calculated for.
+
+- Unit tests for the label check (a shared label, a missing label, a configurable product's child, labels already unique), the line left without tax, the 16% check (including one-cent rounding on cheap lines and tax on a free line), the per-pricing summary and its source on V1 SOAP, V3 REST and the Magento fallback.
+- Unit tests for the order placement check (lines that add up, a mismatch, TaxCloud off for the order's store, Fixed Product Tax, dynamic bundles counted once) and for the diagnostics file's new order checks and summary.
+- An integration test that copies a priced cart line the way Magento does, keeping its label, and checks that both lines get their own tax, that the lines and shipping add up to the cart's and the order's tax, and that the shared label is logged.
 
 ## 1.6.2
 

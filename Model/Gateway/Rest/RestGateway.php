@@ -28,6 +28,7 @@ use Taxcloud\Magento2\Model\Event\GatewayEventDispatcher;
 use Taxcloud\Magento2\Model\Fallback\MagentoTaxFallback;
 use Taxcloud\Magento2\Model\Gateway\RequestBuilder;
 use Taxcloud\Magento2\Model\Gateway\RetryPolicy;
+use Taxcloud\Magento2\Model\LineTax\LookupSource;
 use Taxcloud\Magento2\Model\Logging\GatewayLogger;
 use Taxcloud\Magento2\Model\PostalCodeParser;
 use Throwable;
@@ -317,6 +318,7 @@ class RestGateway implements GatewayInterface
         $cacheResult = $this->resultCache->getLookup($payload, $indexedItems, $storeId);
         if ($cacheResult) {
             $this->tclogger->info('Using Cache');
+            $quote->setData(LookupSource::QUOTE_KEY, LookupSource::CACHE);
             return $cacheResult;
         }
 
@@ -379,6 +381,7 @@ class RestGateway implements GatewayInterface
             . 's (capped at the store\'s next local midnight)'
         );
         $this->resultCache->saveLookup($payload, $result, $indexedItems, $storeId);
+        $quote->setData(LookupSource::QUOTE_KEY, LookupSource::LIVE);
 
         return $result;
     }

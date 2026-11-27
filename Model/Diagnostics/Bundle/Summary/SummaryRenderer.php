@@ -677,6 +677,7 @@ class SummaryRenderer
         }
         $out[] = '';
         $out[] = '_TICs are resolved from the catalog as it is now; a TIC changed since checkout will differ._';
+        $out = array_merge($out, $this->lineTaxChecks($order, $outcome, $flags));
 
         $documents = [];
         foreach (['invoices' => 'invoice', 'credit_memos' => 'credit memo'] as $key => $label) {
@@ -697,6 +698,82 @@ class SummaryRenderer
         }
         $out[] = 'Documents: ' . ($documents === [] ? 'none' : implode(' · ', $documents));
         $out[] = '';
+
+        return $out;
+    }
+
+    /**
+     * How the order's tax adds up: rate outliers, lines against the order's
+     * tax, and Magento's own applied-tax records.
+     *
+     * @param array  $order
+     * @param string $outcome The order's processing outcome
+     * @param array  $flags
+     * @return string[]
+     */
+    private function lineTaxChecks(array $order, string $outcome, array &$flags): array
+    {
+        $checks = $order['line_tax_checks'] ?? null;
+        if (!is_array($checks)) {
+            return [];
+        }
+
+        $out = [];
+        $ceiling = $checks['rate_ceiling_percent'] ?? 16;
+        $outliers = (array) ($checks['rate_outliers'] ?? []);
+        $totals = (array) ($checks['totals'] ?? []);
+        $applied = (array) ($order['magento_applied_taxes'] ?? []);
+        $rates = (array) ($applied['rates'] ?? []);
+
+        $parts = [];
+        if ($outliers === []) {
+            $parts[] = 'no line above ' . $ceiling . '%';
+        } else {
+            $described = [];
+            foreach ($outliers as $line) {
+                $rate = $line['effective_rate_percent'] ?? null;
+                $described[] = '`' . $this->cell((string) ($line['sku'] ?? '?')) . '` ' . ($line['tax'] ?? '?')
+                    . ' on ' . ($line['basis'] ?? '?') . ' (' . ($rate === null ? 'no taxable amount' : $rate . '%')
+                    . ')';
+            }
+            $parts[] = '**' . count($outliers) . ' line(s) above ' . $ceiling . '%**: ' . implode(', ', $described);
+            $flags['warnings'][] = 'Line tax on this order is above ' . $ceiling . '% of the line, which no sales tax'
+                . ' rate explains: ' . implode(', ', $described) . '. Compare with TaxCloud\'s record of the cart.';
+        }
+
+        $money = static fn ($v) => number_format((float) $v, 2, '.', '');
+        if (!empty($checks['has_fixed_product_tax'])) {
+            $parts[] = 'totals not compared (Fixed Product Tax)';
+        } elseif ($totals !== []) {
+            $sum = 'lines ' . $money($totals['lines_tax'] ?? 0) . ' + shipping ' . $money($totals['shipping_tax'] ?? 0);
+            if (!empty($totals['matches'])) {
+                $parts[] = $sum . ' = order tax ' . $money($totals['order_tax'] ?? 0);
+            } else {
+                $parts[] = '**' . $sum . ' ≠ order tax ' . $money($totals['order_tax'] ?? 0) . '** (difference '
+                    . $money($totals['difference'] ?? 0) . ')';
+                $flags['warnings'][] = 'This order\'s tax (' . $money($totals['order_tax'] ?? 0) . ') is not its'
+                    . ' lines\' tax (' . $money($totals['lines_tax'] ?? 0) . ') plus shipping tax ('
+                    . $money($totals['shipping_tax'] ?? 0) . '): a line lost or kept tax TaxCloud did not give it,'
+                    . ' or another module added tax that is not on any line.';
+            }
+        }
+
+        if (isset($applied['error'])) {
+            $parts[] = 'Magento applied-tax records unreadable: ' . $this->cell((string) $applied['error']);
+        } elseif ($rates === []) {
+            $parts[] = 'no Magento applied-tax records';
+        } else {
+            $codes = array_map(fn ($rate) => $this->cell((string) ($rate['code'] ?? '?')) . ' '
+                . ($rate['percent'] ?? '?') . '%', $rates);
+            $parts[] = '**' . count($rates) . ' Magento applied-tax record(s)**: ' . implode(', ', $codes);
+            if ($outcome !== 'skip') {
+                $flags['warnings'][] = 'Magento\'s own tax rules recorded applied tax rates on this order ('
+                    . implode(', ', $codes) . '). Lines TaxCloud prices record none, so part of this order\'s tax'
+                    . ' came from Magento\'s tax rules: the TaxCloud tax collector not running, or Fixed Product Tax.';
+            }
+        }
+
+        $out[] = 'Line tax checks: ' . implode(' · ', $parts);
 
         return $out;
     }

@@ -17,6 +17,9 @@
 
 namespace Taxcloud\Magento2\Model;
 
+use Taxcloud\Magento2\Model\LineTax\LineTaxInspector;
+use Taxcloud\Magento2\Model\LineTax\LookupSource;
+
 /**
  * Tax totals calculation model
  * @SuppressWarnings(PHPMD.CouplingBetweenObjects)
@@ -62,6 +65,14 @@ class Tax extends \Magento\Tax\Model\Sales\Total\Quote\Tax
     private $skipResolver;
 
     /**
+     * Rate and total rules shared with the order placement check and the
+     * diagnostics bundle.
+     *
+     * @var LineTaxInspector
+     */
+    private $lineTaxInspector;
+
+    /**
      * Class constructor
      *
      * @param \Magento\Tax\Model\Config $taxConfig
@@ -77,6 +88,7 @@ class Tax extends \Magento\Tax\Model\Sales\Total\Quote\Tax
      * @param \Psr\Log\LoggerInterface $tclogger Config-gated proxy, bound in di.xml
      * @param \Magento\Framework\Serialize\Serializer\Json $serializer
      * @param \Taxcloud\Magento2\Model\OrderRule\QuoteSkipResolver|null $skipResolver Bound in di.xml
+     * @param LineTaxInspector|null $lineTaxInspector Bound in di.xml; stateless, so defaulted when absent
      */
     public function __construct(
         \Magento\Tax\Model\Config $taxConfig,
@@ -91,10 +103,12 @@ class Tax extends \Magento\Tax\Model\Sales\Total\Quote\Tax
         \Taxcloud\Magento2\Api\LookupGatewayInterface $tcapi,
         \Psr\Log\LoggerInterface $tclogger,
         ?\Magento\Framework\Serialize\Serializer\Json $serializer = null,
-        ?\Taxcloud\Magento2\Model\OrderRule\QuoteSkipResolver $skipResolver = null
+        ?\Taxcloud\Magento2\Model\OrderRule\QuoteSkipResolver $skipResolver = null,
+        ?LineTaxInspector $lineTaxInspector = null
     ) {
         $this->taxcloudConfig = $taxcloudConfig;
         $this->skipResolver = $skipResolver;
+        $this->lineTaxInspector = $lineTaxInspector ?? new LineTaxInspector();
         $this->tcapi = $tcapi;
 
         $this->tclogger = $tclogger;
@@ -160,13 +174,20 @@ class Tax extends \Magento\Tax\Model\Sales\Total\Quote\Tax
             return $this;
         }
 
+        // Every map from here on is keyed by an item's tax-calculation label,
+        // and the last item holding a label wins: an item sharing its label
+        // with another would never get its own tax.
+        $this->ensureUniqueLabels($quote, $shippingAssignment->getItems());
+
         $baseTaxDetails = $this->getQuoteTaxDetails($shippingAssignment, $total, true);
         $taxDetails = $this->getQuoteTaxDetails($shippingAssignment, $total, false);
 
         //Populate address and items with tax calculation results
         $itemsByType = $this->organizeItemTaxDetailsByType($taxDetails, $baseTaxDetails);
 
-        // Fetch tax amount from TaxCloud
+        // Fetch tax amount from TaxCloud. The gateways and the Magento
+        // fallback record where the amounts came from; clear any earlier mark.
+        $quote->unsetData(LookupSource::QUOTE_KEY);
         $taxAmounts = $this->tcapi->lookupTaxes($itemsByType, $shippingAssignment, $quote);
 
         // Typed as core types them (CommonTaxCollector::processProductItems):
@@ -188,6 +209,10 @@ class Tax extends \Magento\Tax\Model\Sales\Total\Quote\Tax
         }
 
         $productTaxTotal = 0.0;
+
+        // Per-line record of what this pass wrote, for the integrity checks.
+        $lines = [];
+        $writtenItems = [];
 
         if (isset($itemsByType[self::ITEM_TYPE_PRODUCT])) {
             foreach ($itemsByType[self::ITEM_TYPE_PRODUCT] as $code => $itemTaxDetail) {
@@ -221,9 +246,26 @@ class Tax extends \Magento\Tax\Model\Sales\Total\Quote\Tax
                     $productTaxTotal += (float) $taxAmount;
                 }
 
-                // Snapshot pre-tax values on first collect; reuse on subsequent passes.
-                // Without this, any 3rd-party collector that mutates getPrice()/getRowTotal()
-                // between collect() invocations causes incl-tax to compound (see order #2000543282).
+                $writtenItems[spl_object_id($quoteItem)] = true;
+                if (!$isPricedByChildren) {
+                    // A bundle parent priced by its children only echoes their
+                    // tax; the children are recorded as lines of their own.
+                    $lines[] = [
+                        'code' => (string) $code,
+                        'sku' => (string) $quoteItem->getSku(),
+                        'price' => (float) $taxDetail->getPrice(),
+                        'qty' => (float) $effectiveQty,
+                        'tax' => (float) $taxAmount,
+                        'basis' => (float) $taxDetail->getRowTotal() - (float) $quoteItem->getDiscountAmount(),
+                    ];
+                }
+
+                // Snapshot pre-tax values on first collect and reuse them on later
+                // passes, so the incl-tax fields below never build on an amount a
+                // third-party collector changed in between. Core's
+                // updateItemTaxInfo() (via processProductItems()) rewrites these
+                // fields from the tax details afterwards, so this only governs the
+                // values seen until then; it does not affect the tax amount itself.
                 // Snapshot invalidates on qty change so genuine cart edits are picked up.
                 $currentQty = $effectiveQty;
                 if ($quoteItem->getData('taxcloud_pretax_price') === null
@@ -277,6 +319,8 @@ class Tax extends \Magento\Tax\Model\Sales\Total\Quote\Tax
             $this->processProductItems($shippingAssignment, $itemsByType[self::ITEM_TYPE_PRODUCT], $total);
         }
 
+        $this->reportUnwrittenItems($quote, $shippingAssignment->getItems(), $writtenItems);
+
         if (isset($itemsByType[self::ITEM_TYPE_SHIPPING])) {
             $shippingTaxDetails = $itemsByType[self::ITEM_TYPE_SHIPPING]
                 [self::ITEM_CODE_SHIPPING][self::KEY_ITEM];
@@ -313,6 +357,8 @@ class Tax extends \Magento\Tax\Model\Sales\Total\Quote\Tax
             $this->processShippingTaxInfo($shippingAssignment, $total, $shippingTaxDetails, $baseShippingTaxDetails);
         }
 
+        $this->reportLineTax($quote, $lines, (float) ($taxAmounts[self::ITEM_TYPE_SHIPPING] ?? 0));
+
         //Process taxable items that are not product or shipping
         $this->processExtraTaxables($total, $itemsByType);
 
@@ -343,6 +389,196 @@ class Tax extends \Magento\Tax\Model\Sales\Total\Quote\Tax
         }
 
         return $this;
+    }
+
+    /**
+     * Give every item Magento will price a tax-calculation label no other item holds.
+     *
+     * Core assigns a label (`sequence-N`, from this collector's counter) only to
+     * an item that has none, and keys every lookup by it. Two ways leave two
+     * items holding one label: a cloned item keeps its original's (Quote::merge()
+     * at login, extensions duplicating lines), and an item added after the
+     * subtotal collector labelled the cart gets its label from this collector's
+     * own counter, which can repeat one the subtotal collector handed out. The
+     * later item would then never receive its own tax. Labels are transient
+     * request-scoped keys, and the result cache maps answers by line position,
+     * so a new label changes neither the request nor the cache key.
+     *
+     * @param \Magento\Quote\Model\Quote $quote
+     * @param array $items The shipping assignment's quote items
+     * @return void
+     */
+    private function ensureUniqueLabels($quote, array $items): void
+    {
+        $priced = [];
+        $taken = [];
+        foreach ($items as $item) {
+            if (!$this->isLabelledByCore($item)) {
+                continue;
+            }
+            $priced[] = $item;
+            $label = $item->getTaxCalculationItemId();
+            if ($label !== null && $label !== '') {
+                $taken[(string) $label] = true;
+            }
+        }
+
+        /** @var array<string, int> $holders label => spl_object_id of the item keeping it */
+        $holders = [];
+        $shared = [];
+        foreach ($priced as $item) {
+            $label = $item->getTaxCalculationItemId();
+            $objectId = spl_object_id($item);
+            if ($label !== null && $label !== '') {
+                $label = (string) $label;
+                if (!isset($holders[$label]) || $holders[$label] === $objectId) {
+                    $holders[$label] = $objectId;
+                    continue;
+                }
+                $shared[] = $this->describeItem($item) . ' had label ' . $label;
+            }
+
+            do {
+                $fresh = 'sequence-' . $this->getNextIncrement();
+            } while (isset($taken[$fresh]));
+            $taken[$fresh] = true;
+            $holders[$fresh] = $objectId;
+            $item->setTaxCalculationItemId($fresh);
+        }
+
+        if ($shared !== []) {
+            $this->tclogger->warning(
+                'Quote ' . ($quote->getId() ?: '(new)') . ': cart items shared a tax calculation label, so one'
+                . ' of them would not have received its own tax; relabelled before pricing: '
+                . implode('; ', $shared)
+            );
+        }
+    }
+
+    /**
+     * Whether core's mapItems() prices this item under a label of its own:
+     * top-level items, and the children of a parent whose children are
+     * calculated (dynamic-price bundles). Configurable children are not.
+     *
+     * @param \Magento\Quote\Model\Quote\Item\AbstractItem $item
+     * @return bool
+     */
+    private function isLabelledByCore($item): bool
+    {
+        $parent = $item->getParentItem();
+        if (!$parent) {
+            return true;
+        }
+
+        return $parent->getHasChildren() && $parent->isChildrenCalculated();
+    }
+
+    /**
+     * Warn about any top-level item this pass wrote no tax to.
+     *
+     * With unique labels this should never happen; it catches whatever else
+     * drops a line (a stale address item list, an item swapped mid-collect).
+     * The item keeps whatever amounts it already carried.
+     *
+     * @param \Magento\Quote\Model\Quote $quote
+     * @param array $items The shipping assignment's quote items
+     * @param array<int, bool> $writtenItems spl_object_id => true
+     * @return void
+     */
+    private function reportUnwrittenItems($quote, array $items, array $writtenItems): void
+    {
+        $missed = [];
+        foreach ($items as $item) {
+            if ($item->getParentItem() || $item->isDeleted() || isset($writtenItems[spl_object_id($item)])) {
+                continue;
+            }
+            $missed[] = $this->describeItem($item);
+        }
+
+        if ($missed !== []) {
+            $this->tclogger->warning(
+                'Quote ' . ($quote->getId() ?: '(new)') . ': no TaxCloud tax was written to '
+                . implode('; ', $missed) . '; it keeps the tax it already had'
+            );
+        }
+    }
+
+    /**
+     * Log this pass's line tax, and any line whose tax no real rate explains.
+     *
+     * Log-only: amounts are never changed here.
+     *
+     * @param \Magento\Quote\Model\Quote $quote
+     * @param array<int, array{code: string, sku: string, price: float, qty: float, tax: float, basis: float}> $lines
+     * @param float $shippingTax
+     * @return void
+     */
+    private function reportLineTax($quote, array $lines, float $shippingTax): void
+    {
+        if ($lines === []) {
+            return;
+        }
+
+        $source = $quote->getData(LookupSource::QUOTE_KEY);
+        $source = is_string($source) && $source !== '' ? $source : LookupSource::NONE;
+        $table = [];
+        $outliers = [];
+        foreach ($lines as $line) {
+            $table[] = sprintf(
+                '%s %s %s x %s = %s',
+                $line['code'],
+                $line['sku'] !== '' ? $line['sku'] : '(no sku)',
+                $this->amount($line['price']),
+                rtrim(rtrim(number_format($line['qty'], 4, '.', ''), '0'), '.'),
+                $this->amount($line['tax'])
+            );
+            if ($this->lineTaxInspector->isImplausible($line['tax'], $line['basis'])) {
+                $rate = $this->lineTaxInspector->effectiveRatePercent($line['tax'], $line['basis']);
+                $outliers[] = sprintf(
+                    '%s %s taxed %s on %s (%s)',
+                    $line['code'],
+                    $line['sku'] !== '' ? $line['sku'] : '(no sku)',
+                    $this->amount($line['tax']),
+                    $this->amount($line['basis']),
+                    $rate === null ? 'no taxable amount' : number_format($rate, 2, '.', '') . '%'
+                );
+            }
+        }
+        $summary = implode('; ', $table) . '; shipping ' . $this->amount($shippingTax);
+
+        $this->tclogger->info('Line tax (source: ' . $source . '): ' . $summary);
+
+        if ($outliers !== []) {
+            $this->tclogger->critical(
+                'Quote ' . ($quote->getId() ?: '(new)') . ': line tax above '
+                . (int) round(LineTaxInspector::RATE_CEILING * 100) . '% of the line, which no sales tax rate'
+                . ' explains: ' . implode('; ', $outliers)
+                . '. Source: ' . $source . '. All lines: ' . $summary
+            );
+        }
+    }
+
+    /**
+     * Item identification for log lines: quote item ID and SKU only.
+     *
+     * @param \Magento\Quote\Model\Quote\Item\AbstractItem $item
+     * @return string
+     */
+    private function describeItem($item): string
+    {
+        $itemId = $item->getData('item_id');
+        $sku = (string) $item->getSku();
+
+        return 'item ' . ($itemId !== null ? (string) $itemId : '(new)') . ' (' . ($sku !== '' ? $sku : 'no sku') . ')';
+    }
+
+    /**
+     * @param float $amount
+     * @return string
+     */
+    private function amount(float $amount): string
+    {
+        return number_format($amount, 2, '.', '');
     }
 
     /**

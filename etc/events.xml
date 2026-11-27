@@ -34,6 +34,11 @@
     -->
     <observer name="taxcloudVerifyTaxCollector" instance="Taxcloud\Magento2\Observer\Sales\VerifyTaxCollector"/>
     <!--
+      Log-only: the order's tax against its lines' tax plus shipping tax, while
+      the converted order and the quote's collector mark are both in hand.
+    -->
+    <observer name="taxcloudVerifyLineTaxTotals" instance="Taxcloud\Magento2\Observer\Sales\VerifyLineTaxTotals"/>
+    <!--
       The order's processing outcome, decided once from the order rules. The
       order is numbered by now and not yet saved, so the outcome and its
       comment are saved with it.
