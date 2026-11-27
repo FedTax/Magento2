@@ -1184,7 +1184,8 @@ class RestGatewayTest extends TestCase
     {
         $gateway = $this->gateway();
         $this->restRequestBuilder->method('buildVerifyAddressPayload')->willReturn(self::V3_VERIFY_PAYLOAD);
-        $this->resultCache->method('getAddress')->willReturn(false);
+        $this->resultCache->method('getVerification')->willReturn(null);
+        $this->config->method('getRestConnectionId')->willReturn('conn-1');
 
         $requestArgs = null;
         $this->restClient->method('request')->willReturnCallback(function (...$args) use (&$requestArgs) {
@@ -1193,7 +1194,8 @@ class RestGatewayTest extends TestCase
                 'line1' => '100 Main St', 'city' => 'Bronx', 'state' => 'NY', 'zip' => '10451-1234',
             ]));
         });
-        $this->resultCache->expects($this->once())->method('saveAddress');
+        $this->resultCache->expects($this->once())->method('saveVerification')
+            ->with('rest', 'conn-1', self::V1_ADDRESS_INPUT, $this->callback('is_array'), self::STORE_ID);
 
         $result = $gateway->verifyAddress(self::V1_ADDRESS_INPUT, self::STORE_ID);
 
@@ -1220,33 +1222,116 @@ class RestGatewayTest extends TestCase
         $gateway = $this->gateway();
         $this->restRequestBuilder->method('buildVerifyAddressPayload')->willReturn(self::V3_VERIFY_PAYLOAD);
         $cached = ['Address1' => '100 Main St', 'City' => 'Bronx'];
-        $this->resultCache->method('getAddress')->willReturn($cached);
+        $this->resultCache->method('getVerification')->willReturn($cached);
         $this->restClient->expects($this->never())->method('request');
 
         $this->assertSame($cached, $gateway->verifyAddress(self::V1_ADDRESS_INPUT, self::STORE_ID));
     }
 
-    public function testVerifyAddressFailuresReturnFalse()
+    public function testVerifyAddressRemembersFailureWithoutRequest()
     {
-        // Non-2xx.
         $gateway = $this->gateway();
-        $this->restRequestBuilder->method('buildVerifyAddressPayload')->willReturn(self::V3_VERIFY_PAYLOAD);
-        $this->resultCache->method('getAddress')->willReturn(false);
-        $this->restClient->method('request')->willReturn(new RestResponse(422, '{"detail":"unverifiable"}'));
-        $this->assertFalse($gateway->verifyAddress(self::V1_ADDRESS_INPUT, self::STORE_ID));
+        $this->resultCache->method('getVerification')->willReturn(false);
+        $this->restClient->expects($this->never())->method('request');
+        $this->resultCache->expects($this->never())->method('saveVerificationFailure');
 
-        // Unusable body.
-        $gateway = $this->gateway();
-        $this->restRequestBuilder->method('buildVerifyAddressPayload')->willReturn(self::V3_VERIFY_PAYLOAD);
-        $this->resultCache->method('getAddress')->willReturn(false);
-        $this->restClient->method('request')->willReturn(new RestResponse(200, '{}'));
         $this->assertFalse($gateway->verifyAddress(self::V1_ADDRESS_INPUT, self::STORE_ID));
+        $this->assertSame([], $this->dispatchedEvents, 'no before/after events without a live call');
+    }
 
-        // Transport failure.
+    /**
+     * Each failure is returned as false and remembered; only a failure that
+     * says TaxCloud cannot verify the address is definitive (cached for later
+     * requests). Rate limiting, server errors, credential rejections and
+     * transport errors are remembered for the request only. None is retried.
+     *
+     * @dataProvider verifyFailureProvider
+     */
+    #[\PHPUnit\Framework\Attributes\DataProvider('verifyFailureProvider')]
+    public function testVerifyAddressFailuresAreRememberedAndNotRetried($outcome, bool $definitive)
+    {
         $gateway = $this->gateway();
         $this->restRequestBuilder->method('buildVerifyAddressPayload')->willReturn(self::V3_VERIFY_PAYLOAD);
-        $this->resultCache->method('getAddress')->willReturn(false);
-        $this->restClient->method('request')->willThrowException(new RestTransportException('boom'));
+        $this->resultCache->method('getVerification')->willReturn(null);
+        $this->config->method('getRestConnectionId')->willReturn('conn-1');
+        $calls = $this->exactly(1);
+        if ($outcome instanceof \Throwable) {
+            $this->restClient->expects($calls)->method('request')->willThrowException($outcome);
+        } else {
+            $this->restClient->expects($calls)->method('request')->willReturn($outcome);
+        }
+        $this->resultCache->expects($this->once())->method('saveVerificationFailure')
+            ->with('rest', 'conn-1', self::V1_ADDRESS_INPUT, $definitive, self::STORE_ID)
+            ->willReturn($definitive ? 3600 : 0);
+        $this->resultCache->expects($this->never())->method('saveVerification');
+
         $this->assertFalse($gateway->verifyAddress(self::V1_ADDRESS_INPUT, self::STORE_ID));
+    }
+
+    public static function verifyFailureProvider(): array
+    {
+        return [
+            'unverifiable (422)' => [new RestResponse(422, '{"detail":"unverifiable"}'), true],
+            'bad request (400)' => [new RestResponse(400, '{"detail":"bad zip"}'), true],
+            'usable status, unusable body' => [new RestResponse(200, '{}'), true],
+            'unauthorized (401)' => [new RestResponse(401, '{"title":"Unauthorized"}'), false],
+            'forbidden (403)' => [new RestResponse(403, '{"title":"Forbidden"}'), false],
+            'rate limited (429)' => [new RestResponse(429, ''), false],
+            'server error (500)' => [new RestResponse(500, ''), false],
+            'unavailable (503)' => [new RestResponse(503, ''), false],
+            'transport error' => [new RestTransportException('boom'), false],
+        ];
+    }
+
+    /**
+     * End to end over a real ResultCache: an unverifiable address costs one
+     * request however many totals passes run, in one request.
+     */
+    public function testVerifyAddressSendsAnUnverifiableAddressOnce()
+    {
+        $gateway = $this->gateway();
+        $this->delegateVerificationToRealCache();
+        $this->restRequestBuilder->method('buildVerifyAddressPayload')->willReturn(self::V3_VERIFY_PAYLOAD);
+        $this->config->method('getRestConnectionId')->willReturn('conn-1');
+        $this->restClient->expects($this->once())->method('request')
+            ->willReturn(new RestResponse(422, '{"detail":"unverifiable"}'));
+
+        for ($pass = 0; $pass < 5; $pass++) {
+            $this->assertFalse($gateway->verifyAddress(self::V1_ADDRESS_INPUT, self::STORE_ID));
+        }
+    }
+
+    /**
+     * Outcomes are per store: the same address on another store is verified
+     * again.
+     */
+    public function testVerifyAddressOutcomeIsPerStore()
+    {
+        $gateway = $this->gateway();
+        $this->delegateVerificationToRealCache();
+        $this->restRequestBuilder->method('buildVerifyAddressPayload')->willReturn(self::V3_VERIFY_PAYLOAD);
+        $this->config->method('getRestConnectionId')->willReturn('conn-1');
+        $this->restClient->expects($this->exactly(2))->method('request')
+            ->willReturn(new RestResponse(422, '{"detail":"unverifiable"}'));
+
+        $this->assertFalse($gateway->verifyAddress(self::V1_ADDRESS_INPUT, 1));
+        $this->assertFalse($gateway->verifyAddress(self::V1_ADDRESS_INPUT, 2));
+        $this->assertFalse($gateway->verifyAddress(self::V1_ADDRESS_INPUT, 1));
+    }
+
+    /**
+     * Route the verification calls on the mocked ResultCache to a real one
+     * over an in-memory backend.
+     */
+    private function delegateVerificationToRealCache(): void
+    {
+        $realCache = $this->inMemoryResultCache();
+        foreach (['getVerification', 'saveVerification', 'saveVerificationFailure'] as $method) {
+            $this->resultCache->method($method)->willReturnCallback(
+                static function (...$args) use ($realCache, $method) {
+                    return $realCache->$method(...$args);
+                }
+            );
+        }
     }
 }

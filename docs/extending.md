@@ -38,6 +38,13 @@ Stores on V3 REST fire a parallel set, carrying v3 JSON shapes:
 Context objects are the same as on the SOAP events. V3 payloads never contain
 credentials — authentication is in HTTP headers.
 
+!!! note "Address verification events fire only when a request is sent"
+    The outcome of an address verification, success or failure, is remembered
+    under the address as the extension built it, before a
+    `*_verify_address_before` observer changes the request. A remembered
+    outcome is returned without firing either verify event. Within one page
+    load this applies even when caching is off.
+
 !!! note "Cart-page estimates carry a placeholder address"
     A lookup for a quote address with no street and/or city (the cart page's
     *Estimate Shipping and Tax* box) is sent with the literal `ESTIMATE` in

@@ -36,14 +36,68 @@ class CacheKeyBuilderTest extends TestCase
         );
     }
 
-    public function testForAddressMatchesLegacyFormat()
+    private const ADDRESS = [
+        'Address1' => '100 Main St', 'Address2' => '', 'City' => 'Bronx',
+        'State' => 'NY', 'Zip5' => '10451', 'Zip4' => '',
+    ];
+
+    public function testForVerificationUsesTheAddressPrefix()
     {
-        $params = ['address1' => '1 Infinite Loop', 'zip5' => '95014'];
+        $key = $this->builder->forVerification('soap', 'api-1', self::ADDRESS, '1');
+
+        $this->assertStringStartsWith(CacheKeyBuilder::PREFIX_ADDRESS, $key);
+        $this->assertStringNotContainsString('api-1', $key, 'the account is hashed, never stored in the key');
+    }
+
+    /**
+     * Case and whitespace differences are the same address to TaxCloud and
+     * must share one entry.
+     */
+    public function testForVerificationIgnoresCaseAndWhitespace()
+    {
+        $variant = [
+            'Address1' => "  100   MAIN st ", 'Address2' => '', 'City' => 'BRONX ',
+            'State' => 'ny', 'Zip5' => '10451', 'Zip4' => '',
+        ];
 
         $this->assertSame(
-            'taxcloud_address_' . hash('sha256', json_encode($params)),
-            $this->builder->forAddress($params)
+            $this->builder->forVerification('soap', 'api-1', self::ADDRESS, '1'),
+            $this->builder->forVerification('soap', 'api-1', $variant, '1')
         );
+    }
+
+    public function testForVerificationTreatsMissingFieldsAsEmpty()
+    {
+        $partial = self::ADDRESS;
+        unset($partial['Address2'], $partial['Zip4']);
+
+        $this->assertSame(
+            $this->builder->forVerification('rest', 'conn-1', self::ADDRESS, '1'),
+            $this->builder->forVerification('rest', 'conn-1', $partial, '1')
+        );
+    }
+
+    /**
+     * @dataProvider verificationKeyDimensions
+     */
+    #[\PHPUnit\Framework\Attributes\DataProvider('verificationKeyDimensions')]
+    public function testForVerificationDiffersAcrossEachDimension(string $transport, string $account, array $address, string $store)
+    {
+        $this->assertNotSame(
+            $this->builder->forVerification('soap', 'api-1', self::ADDRESS, '1'),
+            $this->builder->forVerification($transport, $account, $address, $store)
+        );
+    }
+
+    public static function verificationKeyDimensions(): array
+    {
+        return [
+            'another store' => ['soap', 'api-1', self::ADDRESS, '2'],
+            'another transport' => ['rest', 'api-1', self::ADDRESS, '1'],
+            'another account' => ['soap', 'api-2', self::ADDRESS, '1'],
+            'another street' => ['soap', 'api-1', ['Address1' => '102 Main St'] + self::ADDRESS, '1'],
+            'a ZIP+4' => ['soap', 'api-1', ['Zip4' => '1234'] + self::ADDRESS, '1'],
+        ];
     }
 
     public function testForExemptCertStatesScopesByCustomerCertificateAndAccount()

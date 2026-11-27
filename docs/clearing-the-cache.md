@@ -10,10 +10,15 @@ occasionally confusing when you are making changes.
 |---|---|---|
 | Tax lookups | 24 hours by default | [Cache Lifetime](settings.md#cache-lifetime) |
 | Address verifications | 24 hours by default | [Cache Lifetime](settings.md#cache-lifetime) |
+| Addresses TaxCloud could not verify | 1 hour, or the Cache Lifetime if shorter | [Cache Lifetime](settings.md#cache-lifetime) |
 | A customer's exemption certificates | 1 hour, fixed | Not configurable |
 
 Note the last row: **Cache Lifetime does not affect certificates**. They are
 cached for an hour regardless.
+
+An address TaxCloud could not verify is remembered so it is not sent again on
+every checkout step. If TaxCloud could not be reached at all, the address is
+tried again on the shopper's next page load.
 
 ## When to clear it
 
@@ -50,12 +55,15 @@ are untouched, so this does not cost a site-wide cache warm-up.
 Two ways, with different reach:
 
 **Cache Lifetime = 0** stops tax lookups and address verifications being cached
-for that store. Certificates are still cached for an hour.
+for that store. Certificates are still cached for an hour. An address is still
+verified only once per page load, so one checkout step does not send it to
+TaxCloud several times.
 
 **Disable the TaxCloud cache type** — *System → Cache Management*, tick
 **TaxCloud**, Actions → Disable — stops all TaxCloud caching regardless of the
-Cache Lifetime setting. Useful for telling whether a wrong figure is stale or
-freshly returned.
+Cache Lifetime setting, apart from the same once-per-page-load rule for address
+verification. Useful for telling whether a wrong figure is stale or freshly
+returned.
 
 !!! warning "Remember to turn it back on"
     With caching disabled, every checkout page load calls TaxCloud. That is slow

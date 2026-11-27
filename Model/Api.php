@@ -20,6 +20,7 @@ namespace Taxcloud\Magento2\Model;
 use Taxcloud\Magento2\Api\GatewayInterface;
 use Taxcloud\Magento2\Model\Address\EstimateAddress;
 use Taxcloud\Magento2\Model\Cache\ResultCache;
+use Taxcloud\Magento2\Model\Config\Source\ApiType;
 use Taxcloud\Magento2\Model\Config\TaxcloudConfig;
 use Taxcloud\Magento2\Model\Event\GatewayEventDispatcher;
 use Taxcloud\Magento2\Model\Fallback\MagentoTaxFallback;
@@ -1005,7 +1006,14 @@ class Api implements GatewayInterface
     }
 
     /**
-     * Verify address using TaxCloud web services
+     * Verify address using TaxCloud web services.
+     *
+     * Verification is best-effort: on any failure the caller keeps the address
+     * as entered. Every outcome is remembered (see
+     * {@see ResultCache::getVerification()}), so an address TaxCloud cannot
+     * verify is sent once, not on every totals pass, and a failed call is not
+     * retried.
+     *
      * @param array $address
      * @param int|string|\Magento\Store\Api\Data\StoreInterface|null $store Store whose TaxCloud config applies
      * @return bool|array
@@ -1018,19 +1026,29 @@ class Api implements GatewayInterface
 
         $this->tclogger->info('Calling verifyAddress (v1 SOAP)');
 
-        $params = $this->requestBuilder->buildVerifyAddressParams($address, $store);
+        $address = (array) $address;
+        $account = (string) $this->config->getApiId($store);
 
-        // check cache
-        $cacheResult = $this->resultCache->getAddress($params, $store);
-        if ($cacheResult) {
-            $this->tclogger->info('Using Cache');
-            return $cacheResult;
+        // Keyed on the address as entered, before any observer edits the request.
+        $cached = $this->resultCache->getVerification(ApiType::SOAP, $account, $address, $store);
+        if ($cached === false) {
+            $this->tclogger->info(
+                'Using cached verifyAddress failure: this address could not be verified earlier, using it as entered'
+            );
+            return false;
         }
+        if ($cached) {
+            $this->tclogger->info('Using Cache');
+            return $cached;
+        }
+
+        $params = $this->requestBuilder->buildVerifyAddressParams($address, $store);
 
         $client = $this->getClient($store);
 
         if (!$client) {
             $this->tclogger->error('Error encountered during verifyAddress: Cannot get SoapClient');
+            $this->rememberVerifyFailure($account, $address, false, $store);
             return false;
         }
 
@@ -1044,12 +1062,14 @@ class Api implements GatewayInterface
         $this->tclogger->debug('verifyAddress PARAMS: ' . $this->toLogJson($this->redactParamsForLog($params)));
 
         try {
+            // No retry: the lookup goes ahead with the address as entered anyway.
             $verifyResponse = $this->callSoapWithRetry(function () use ($client, $params) {
                 return $client->verifyAddress($params);
-            }, 1, 'verifyAddress');
+            }, 0, 'verifyAddress');
         } catch (Throwable $e) {
             $this->tclogger->error('Error encountered during verifyAddress: ' . $e->getMessage());
             $this->logSoapTrace($client, 'verifyAddress', $store);
+            $this->rememberVerifyFailure($account, $address, false, $store);
             return false;
         }
 
@@ -1060,29 +1080,57 @@ class Api implements GatewayInterface
 
         $this->tclogger->debug('verifyAddress RESPONSE: ' . $this->toLogJson($verifyResponse));
 
-        $verifyResult = $verifyResponse['VerifyAddressResult'];
+        $verifyResult = $verifyResponse['VerifyAddressResult'] ?? null;
 
         // Call after event
         $verifyResult = $this->eventDispatcher->dispatchAfter('taxcloud_verify_address_after', $verifyResult);
+
+        if (!is_array($verifyResult) || !isset($verifyResult['ErrNumber'])) {
+            $this->tclogger->warning('Error encountered during verifyAddress: response carries no result');
+            $this->rememberVerifyFailure($account, $address, false, $store);
+            return false;
+        }
 
         if ($verifyResult['ErrNumber'] == 0) {
             $result = [
                 'Address1' => $verifyResult['Address1'] ?? '',
                 'Address2' => $verifyResult['Address2'] ?? '',
-                'City' => $verifyResult['City'],
-                'State' => $verifyResult['State'],
+                'City' => $verifyResult['City'] ?? '',
+                'State' => $verifyResult['State'] ?? '',
                 'Zip5' => $verifyResult['Zip5'] ?? '',
                 'Zip4' => $verifyResult['Zip4'] ?? '',
             ];
 
             $this->tclogger->info('Caching verifyAddress result for ' . $this->config->getCacheLifetime($store));
-            $this->resultCache->saveAddress($params, $result, $store);
+            $this->resultCache->saveVerification(ApiType::SOAP, $account, $address, $result, $store);
 
             return $result;
-        } else {
-            $this->tclogger->warning('Error encountered during verifyAddress: ' . $verifyResult['ErrDescription']);
-            return false;
         }
+
+        $this->tclogger->warning(
+            'Error encountered during verifyAddress: ' . ($verifyResult['ErrDescription'] ?? '')
+        );
+        $this->rememberVerifyFailure($account, $address, true, $store);
+        return false;
+    }
+
+    /**
+     * Remember a failed verification and log for how long.
+     *
+     * @param string $account
+     * @param array  $address    Address as entered
+     * @param bool   $definitive TaxCloud answered that the address cannot be verified
+     * @param int|string|\Magento\Store\Api\Data\StoreInterface|null $store
+     * @return void
+     */
+    private function rememberVerifyFailure(string $account, array $address, bool $definitive, $store)
+    {
+        $ttl = $this->resultCache->saveVerificationFailure(ApiType::SOAP, $account, $address, $definitive, $store);
+        $this->tclogger->info(
+            $ttl > 0
+                ? 'Caching verifyAddress failure for ' . $ttl . ' s'
+                : 'Remembering verifyAddress failure for the rest of this request'
+        );
     }
 
     /**

@@ -21,6 +21,7 @@ use Taxcloud\Magento2\Api\GatewayInterface;
 use Taxcloud\Magento2\Model\Address\EstimateAddress;
 use Taxcloud\Magento2\Model\Api;
 use Taxcloud\Magento2\Model\Cache\ResultCache;
+use Taxcloud\Magento2\Model\Config\Source\ApiType;
 use Taxcloud\Magento2\Model\Config\TaxcloudConfig;
 use Taxcloud\Magento2\Model\Event\GatewayEventDispatcher;
 use Taxcloud\Magento2\Model\Fallback\MagentoTaxFallback;
@@ -525,6 +526,12 @@ class RestGateway implements GatewayInterface
 
     /**
      * @inheritDoc
+     *
+     * Verification is best-effort: on any failure the caller keeps the address
+     * as entered. Every outcome is remembered (see
+     * {@see ResultCache::getVerification()}), so an address TaxCloud cannot
+     * verify is sent once, not on every totals pass, and a failed call is not
+     * retried.
      */
     public function verifyAddress($address, $store = null)
     {
@@ -534,14 +541,23 @@ class RestGateway implements GatewayInterface
 
         $this->tclogger->info('Calling verifyAddress (v3 REST)');
 
-        $payload = $this->restRequestBuilder->buildVerifyAddressPayload($address);
+        $address = (array) $address;
+        $account = (string) $this->config->getRestConnectionId($store);
 
-        // check cache
-        $cacheResult = $this->resultCache->getAddress($payload, $store);
-        if ($cacheResult) {
-            $this->tclogger->info('Using Cache');
-            return $cacheResult;
+        // Keyed on the address as entered, before any observer edits the request.
+        $cached = $this->resultCache->getVerification(ApiType::REST, $account, $address, $store);
+        if ($cached === false) {
+            $this->tclogger->info(
+                'Using cached verifyAddress failure: this address could not be verified earlier, using it as entered'
+            );
+            return false;
         }
+        if ($cached) {
+            $this->tclogger->info('Using Cache');
+            return $cached;
+        }
+
+        $payload = $this->restRequestBuilder->buildVerifyAddressPayload($address);
 
         // Call before event
         $payload = $this->eventDispatcher->dispatchBefore('taxcloud_rest_verify_address_before', $payload);
@@ -550,11 +566,13 @@ class RestGateway implements GatewayInterface
         $this->tclogger->debug('verifyAddress PAYLOAD: ' . json_encode($payload, JSON_UNESCAPED_SLASHES));
 
         try {
+            // No retry: the lookup goes ahead with the address as entered anyway.
             $response = $this->retryPolicy->executeForResponse(function () use ($payload, $store) {
                 return $this->restClient->request('POST', '/tax/verify-address', $payload, $store, false);
-            });
+            }, 0);
         } catch (Throwable $e) {
             $this->tclogger->error('Error encountered during verifyAddress: ' . $e->getMessage());
+            $this->rememberVerifyFailure($account, $address, false, $store);
             return false;
         }
 
@@ -562,6 +580,7 @@ class RestGateway implements GatewayInterface
 
         if (!$response->isSuccess()) {
             $this->tclogger->warning('Error encountered during verifyAddress: ' . $response->errorDetail());
+            $this->rememberVerifyFailure($account, $address, $this->isUnverifiableStatus($response), $store);
             return false;
         }
 
@@ -572,13 +591,49 @@ class RestGateway implements GatewayInterface
 
         if ($verified === false || !is_array($verified)) {
             $this->tclogger->warning('verifyAddress: v3 response missing address fields');
+            $this->rememberVerifyFailure($account, $address, true, $store);
             return false;
         }
 
         $this->tclogger->info('Caching verifyAddress result for ' . $this->config->getCacheLifetime($store));
-        $this->resultCache->saveAddress($payload, $verified, $store);
+        $this->resultCache->saveVerification(ApiType::REST, $account, $address, $verified, $store);
 
         return $verified;
+    }
+
+    /**
+     * Whether a failed verify-address response means TaxCloud cannot verify
+     * this address (a client error), rather than a passing problem: rate
+     * limiting, a server error or a credential rejection, which a later
+     * request may not repeat.
+     *
+     * @param RestResponse $response
+     * @return bool
+     */
+    private function isUnverifiableStatus(RestResponse $response): bool
+    {
+        $status = $response->getStatus();
+
+        return $status >= 400 && $status < 500 && !in_array($status, [401, 403, 429], true);
+    }
+
+    /**
+     * Remember a failed verification and log for how long.
+     *
+     * @param string $account
+     * @param array  $address    Address as entered
+     * @param bool   $definitive TaxCloud answered that the address cannot be verified
+     * @param int|string|\Magento\Store\Api\Data\StoreInterface|null $store
+     * @return void
+     */
+    private function rememberVerifyFailure(string $account, array $address, bool $definitive, $store)
+    {
+        $ttl = $this->resultCache->saveVerificationFailure(ApiType::REST, $account, $address, $definitive, $store);
+        $this->tclogger->info(
+            $ttl > 0
+                ? 'Caching verifyAddress failure for ' . $ttl . ' s'
+                : 'Remembering verifyAddress failure for the rest of this request'
+        );
     }
 
     /**

@@ -126,6 +126,11 @@ jurisdiction boundaries do not follow five-digit ZIPs.
 
 Cart-page estimates are not verified: they have no street address to verify.
 
+If TaxCloud cannot verify an address, the address is used as the customer
+entered it and tax is still calculated. It is not sent for verification again
+on every checkout step. TaxCloud's answer is remembered for up to an hour, and a
+corrected address is verified straight away.
+
 Turn it off if another extension already validates addresses.
 
 ## Orders that are not sent

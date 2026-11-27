@@ -20,6 +20,7 @@ namespace Taxcloud\Magento2\Model\Cache;
 use Magento\Framework\Cache\FrontendInterface;
 use Magento\Framework\Serialize\SerializerInterface;
 use Magento\Framework\Stdlib\DateTime\TimezoneInterface;
+use Magento\Store\Api\Data\StoreInterface;
 use Magento\Store\Model\ScopeInterface;
 use Taxcloud\Magento2\Model\Api;
 use Taxcloud\Magento2\Model\Config\TaxcloudConfig;
@@ -27,7 +28,7 @@ use Taxcloud\Magento2\Model\Gateway\CacheKeyBuilder;
 
 /**
  * Serialize-and-store cache for TaxCloud response payloads (Lookup rates and
- * VerifyAddress results).
+ * address verification outcomes).
  *
  * Caching is off entirely when the configured lifetime is <= 0: reads never
  * serve a hit and writes are skipped, so a disabled cache leaves nothing behind
@@ -38,7 +39,9 @@ use Taxcloud\Magento2\Model\Gateway\CacheKeyBuilder;
  * (TIC, exemption, address) invalidate on their own, but a rate change or a
  * sales-tax-holiday boundary does not — both take effect on a calendar-day
  * boundary in the jurisdiction, so a cached rate must never outlive one.
- * Address results carry no such boundary and keep the configured lifetime.
+ * Verified addresses carry no such boundary and keep the configured lifetime;
+ * failed verifications are cached for a shorter time, see
+ * {@see getVerification()}.
  *
  * Lookup entries hold tax per request line position and are rebuilt under the
  * caller's item codes on read; see {@see getLookup()}.
@@ -54,6 +57,35 @@ class ResultCache
      */
     private const LOOKUP_LINES = 'lines';
     private const LOOKUP_SHIPPING = 'shipping';
+
+    /**
+     * Longest time, in seconds, a definitive verification failure is cached.
+     */
+    public const VERIFY_FAILURE_MAX_TTL = 3600;
+
+    /**
+     * Most verification outcomes held in memory at once.
+     */
+    public const VERIFY_MEMO_LIMIT = 50;
+
+    /**
+     * Cache tag for address verification entries.
+     */
+    private const TAG_ADDRESS = 'taxcloud_address';
+
+    /**
+     * Key marking a cached entry as a verification failure. Failures need a
+     * non-empty value: {@see get()} reads an empty one as a miss.
+     */
+    private const VERIFY_FAILURE_MARKER = 'taxcloud_unverifiable';
+
+    /**
+     * Verification outcomes seen in this request: cache key => verified
+     * address, or false for a failure.
+     *
+     * @var array<string, array|false>
+     */
+    private $verificationMemo = [];
 
     /**
      * @var FrontendInterface
@@ -175,28 +207,135 @@ class ResultCache
     }
 
     /**
-     * Cached VerifyAddress response for a request payload, or null.
+     * Cached outcome of an address verification.
      *
-     * @param array $params
+     * Successes and failures are both remembered, so an address TaxCloud
+     * cannot verify is not sent again on every totals pass of a checkout:
+     *  - every outcome is held in memory for the rest of the request, even
+     *    when Cache Lifetime is 0 or the TaxCloud cache type is disabled;
+     *  - a success is also stored in the cache for the Cache Lifetime;
+     *  - a definitive failure (TaxCloud answered that the address cannot be
+     *    verified) is stored for the Cache Lifetime, at most
+     *    {@see VERIFY_FAILURE_MAX_TTL} seconds;
+     *  - a transient failure (no answer, timeout, server or credential error)
+     *    is held in memory only, so the next request tries again.
+     *
+     * The key is built from the address as entered, the store, the transport
+     * and the TaxCloud account; see {@see CacheKeyBuilder::forVerification()}.
+     *
+     * @param string $transport `soap` or `rest` (see ApiType)
+     * @param string $account   TaxCloud API login ID (SOAP) or connection ID (REST)
+     * @param array  $address   v1-shaped address as entered
      * @param int|string|\Magento\Store\Api\Data\StoreInterface|null $store
-     * @return mixed|null
+     * @return array|false|null The verified address, false for a remembered
+     *                          failure, or null when nothing is remembered
      */
-    public function getAddress(array $params, $store = null)
+    public function getVerification(string $transport, string $account, array $address, $store = null)
     {
-        return $this->get($this->cacheKeyBuilder->forAddress($params), $store);
+        $key = $this->verificationKey($transport, $account, $address, $store);
+        if (array_key_exists($key, $this->verificationMemo)) {
+            return $this->verificationMemo[$key];
+        }
+
+        $entry = $this->get($key, $store);
+        if (!is_array($entry)) {
+            return null;
+        }
+        $outcome = empty($entry[self::VERIFY_FAILURE_MARKER]) ? $entry : false;
+        $this->remember($key, $outcome);
+
+        return $outcome;
     }
 
     /**
-     * Persist a VerifyAddress response keyed on its request payload.
+     * Remember a successful verification: in memory for the request and in
+     * the cache for the Cache Lifetime.
      *
-     * @param array $params
-     * @param mixed $data
+     * @param string $transport
+     * @param string $account
+     * @param array  $address  v1-shaped address as entered (the key, not the result)
+     * @param array  $verified The verified address
      * @param int|string|\Magento\Store\Api\Data\StoreInterface|null $store
      * @return void
      */
-    public function saveAddress(array $params, $data, $store = null)
+    public function saveVerification(string $transport, string $account, array $address, array $verified, $store = null)
     {
-        $this->save($this->cacheKeyBuilder->forAddress($params), $data, ['taxcloud_address'], $store);
+        $key = $this->verificationKey($transport, $account, $address, $store);
+        $this->remember($key, $verified);
+        $this->save($key, $verified, [self::TAG_ADDRESS], $store);
+    }
+
+    /**
+     * Remember a failed verification.
+     *
+     * Always held in memory for the rest of the request. A definitive failure
+     * is also stored in the cache for the Cache Lifetime, capped at
+     * {@see VERIFY_FAILURE_MAX_TTL} seconds; a transient one is not.
+     *
+     * @param string $transport
+     * @param string $account
+     * @param array  $address    v1-shaped address as entered
+     * @param bool   $definitive TaxCloud answered that the address cannot be verified
+     * @param int|string|\Magento\Store\Api\Data\StoreInterface|null $store
+     * @return int Seconds the failure is stored in the cache; 0 when held in memory only
+     */
+    public function saveVerificationFailure(
+        string $transport,
+        string $account,
+        array $address,
+        bool $definitive,
+        $store = null
+    ): int {
+        $key = $this->verificationKey($transport, $account, $address, $store);
+        $this->remember($key, false);
+        if (!$definitive) {
+            return 0;
+        }
+
+        $lifetime = min($this->config->getCacheLifetime($store), self::VERIFY_FAILURE_MAX_TTL);
+        if ($lifetime <= 0) {
+            return 0;
+        }
+        $this->save($key, [self::VERIFY_FAILURE_MARKER => true], [self::TAG_ADDRESS], $store, $lifetime);
+
+        return $lifetime;
+    }
+
+    /**
+     * @param string $transport
+     * @param string $account
+     * @param array  $address
+     * @param int|string|\Magento\Store\Api\Data\StoreInterface|null $store
+     * @return string
+     */
+    private function verificationKey(string $transport, string $account, array $address, $store)
+    {
+        $storeId = $store instanceof StoreInterface ? $store->getId() : $store;
+
+        return $this->cacheKeyBuilder->forVerification(
+            $transport,
+            $account,
+            $address,
+            $storeId === null ? '' : (string) $storeId
+        );
+    }
+
+    /**
+     * Hold a verification outcome in memory for the rest of the request,
+     * dropping the oldest entry once {@see VERIFY_MEMO_LIMIT} is reached (cron
+     * and queue consumers keep this instance alive for a long time).
+     *
+     * @param string      $key
+     * @param array|false $outcome
+     * @return void
+     */
+    private function remember(string $key, $outcome)
+    {
+        unset($this->verificationMemo[$key]);
+        if (count($this->verificationMemo) >= self::VERIFY_MEMO_LIMIT) {
+            array_shift($this->verificationMemo);
+        }
+        $this->verificationMemo[$key] = $outcome;
     }
 
     /**

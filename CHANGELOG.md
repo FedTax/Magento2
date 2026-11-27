@@ -19,15 +19,34 @@ A bugfix release. Run `bin/magento setup:upgrade` after updating, and in product
 
 - **A credit memo refunding only the Colorado Retail Delivery Fee left the fee filed in TaxCloud.** When every item of an order had been refunded without the fee, the fee came back to the customer on a further credit memo with no items, but nothing was reported to TaxCloud for it. That credit memo now reverses the fee line alone, on both APIs.
 
+- **An address TaxCloud could not verify was sent for verification again on every checkout step.**
+  - With **Verify Address** on, the extension asks TaxCloud to standardise the shipping address before each tax lookup. Checkout recalculates totals several times — on each shipping estimate, when a shipping method is picked, and when the order is placed — and each time the address was verified again.
+  - Only successful answers were kept. An address TaxCloud could not verify was sent again every time, on V1 SOAP and V3 REST alike, even when the tax itself came from the cache. A failed call was also retried once, so a TaxCloud outage doubled every attempt.
+  - Merchants saw this as many VerifyAddress errors in the TaxCloud log for one order, and as more address verifications than tax lookups in TaxCloud's usage figures.
+  - Every verification answer is now remembered for the rest of the page load, even with **Cache Lifetime** set to 0 or the TaxCloud cache disabled.
+  - When TaxCloud answers that an address cannot be verified, that answer is also cached for one hour, or for the Cache Lifetime if shorter. A corrected address is verified straight away.
+  - When TaxCloud cannot be reached or rejects the credentials, the address is tried again on the next page load, not on the next checkout step.
+  - Address verification calls are no longer retried. Tax is still calculated with the address as entered, as before.
+  - On V3 REST, cached verifications are now kept per store and per TaxCloud account, as on V1 SOAP.
+
+  Cached address verifications from before this release are not reused: each address is verified once more after updating. No cache needs flushing.
+
 ### Changed
 
 - **The adjustment distributor is removed.** `Taxcloud\Magento2\Model\RefundDistributor` is deleted and `Taxcloud\Magento2\Model\Gateway\RequestBuilder`'s constructor no longer takes it. Stores in production mode must run `bin/magento setup:di:compile` after updating; custom code constructing `RequestBuilder` directly needs the argument removed.
+
+- **`ResultCache::getAddress()` and `saveAddress()` are replaced** by `getVerification()`, `saveVerification()` and `saveVerificationFailure()`, and **`CacheKeyBuilder::forAddress()`** by `forVerification()`. Only custom code that calls these methods directly needs updating.
+- **The `taxcloud_verify_address_before` and `taxcloud_rest_verify_address_before` observers no longer affect which cached answer is used.** An answer is remembered under the address as the extension built it, so an observer that changes the request no longer causes every verification to miss the cache.
 
 ### Tests
 
 - Unit tests for credit memos with only an adjustment, with items and an Adjustment Refund or Adjustment Fee, with shipping and an adjustment, with a zero-priced item and an adjustment, and with only the Colorado Retail Delivery Fee, on V1 SOAP and V3 REST, plus the refund log line for a credit memo with nothing to report.
 - Integration tests placing real orders and issuing real credit memos: an adjustment-only credit memo sends nothing and logs `nothing to report to TaxCloud`, and an item refunded next to an adjustment comes back alone at its refunded quantity, on V1 SOAP and on V3 REST; a credit memo refunding only the Colorado Retail Delivery Fee returns the fee line alone.
 - The long-SKU integration test now checks that an adjustment-only credit memo sends nothing on either API.
+
+- Unit tests for the remembered answers: successes, definitive and passing failures, the one-hour cap, Cache Lifetime 0, per-store keys, case and spacing, and the in-memory limit.
+- Unit tests on both V1 SOAP and V3 REST that a failed address is sent once, is not retried, and that each kind of failure is classified correctly.
+- An integration test that prices one cart three times with an address TaxCloud cannot verify, on V1 SOAP and V3 REST, checking one verification call and that every lookup carries the address as entered.
 
 ## 1.6.2
 

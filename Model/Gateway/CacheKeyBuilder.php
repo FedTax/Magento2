@@ -33,7 +33,7 @@ class CacheKeyBuilder
     public const PREFIX_RATES = 'taxcloud_rates_';
 
     /**
-     * Prefix for cached VerifyAddress responses.
+     * Prefix for cached address verification outcomes.
      */
     public const PREFIX_ADDRESS = 'taxcloud_address_';
 
@@ -59,14 +59,46 @@ class CacheKeyBuilder
     }
 
     /**
-     * Cache key for a VerifyAddress response, derived from the request payload.
+     * Address fields that identify a verification request, in v1 shape.
+     */
+    private const VERIFICATION_FIELDS = [
+        'Address1', 'Address2', 'City', 'State', 'Zip5', 'Zip4', 'Country', 'PostalCode',
+    ];
+
+    /**
+     * Cache key for an address verification outcome.
      *
-     * @param array $params The VerifyAddress request params
+     * Built from the address AS ENTERED (before any observer edits the
+     * request), so a read and the save that follows it always use the same
+     * key. It identifies the store, the transport (V1 SOAP or V3 REST) and the
+     * TaxCloud account the answer came from, and the address normalized for
+     * case and whitespace, so "100 Main St" and "100  MAIN ST " share one
+     * entry. The account identifier is hashed with the rest, so it never
+     * appears in cache storage keys; secret keys are never part of it.
+     *
+     * @param string          $transport `soap` or `rest` (see ApiType)
+     * @param string          $account   TaxCloud API login ID (SOAP) or connection ID (REST)
+     * @param array           $address   v1-shaped address (Address1/Address2/City/State/Zip5/Zip4)
+     * @param int|string|null $storeId   Store the verification runs for
      * @return string
      */
-    public function forAddress(array $params)
+    public function forVerification(string $transport, string $account, array $address, $storeId)
     {
-        return self::PREFIX_ADDRESS . hash('sha256', json_encode($params));
+        $normalized = [];
+        foreach (self::VERIFICATION_FIELDS as $field) {
+            $raw = trim((string) ($address[$field] ?? ''));
+            // preg_replace() returns null on invalid UTF-8: keep the raw value then.
+            $value = preg_replace('/\s+/u', ' ', $raw) ?? $raw;
+            $normalized[$field] = mb_strtoupper($value, 'UTF-8');
+        }
+
+        return self::PREFIX_ADDRESS . hash('sha256', (string) json_encode([
+            'v' => 2,
+            'store' => (string) $storeId,
+            'transport' => $transport,
+            'account' => $account,
+            'address' => $normalized,
+        ]));
     }
 
     /**

@@ -153,7 +153,7 @@ class VerifyAddressTest extends TestCase
         $this->assertSame('2084', $result['Zip4']);
     }
 
-    public function testVerifyAddressReturnsFalseWhenSoapFaultsOnBothAttempts()
+    public function testVerifyAddressReturnsFalseWhenSoapFaults()
     {
         $api = $this->newApi();
 

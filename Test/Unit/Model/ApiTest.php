@@ -2836,36 +2836,129 @@ class ApiTest extends TestCase
         $this->assertFalse($result);
     }
 
-    /** C3.4: first SOAP attempt throws, retry succeeds — returns mapped address. */
-    public function testVerifyAddressRetriesOnSoapFault()
+    private const VERIFY_INPUT = [
+        'Address1' => '12345 Nowhere Rd', 'Address2' => '', 'City' => 'Nowhere',
+        'State' => 'NY', 'Zip5' => '10001', 'Zip4' => '',
+    ];
+
+    /**
+     * C3.4: verification is best-effort — a SOAP fault is not retried, and the
+     * same request does not try that address again.
+     */
+    public function testVerifyAddressDoesNotRetryASoapFault()
     {
-        $this->configureVerifyAddressScopeConfig('0');
+        $this->configureVerifyAddressScopeConfig('3600');
+        $this->cacheType->method('load')->willReturn(false);
+        $this->setUpPassThroughDataObject();
+        $this->cacheType->expects($this->never())->method('save');
+
+        $this->mockSoapClient->expects($this->once())
+            ->method('verifyAddress')
+            ->willThrowException(new \SoapFault('SOAP-ERROR', 'transient'));
+
+        $this->assertFalse($this->api->verifyAddress(self::VERIFY_INPUT));
+        $this->assertFalse($this->api->verifyAddress(self::VERIFY_INPUT));
+    }
+
+    /**
+     * C3.5: an address TaxCloud cannot verify (ErrNumber != 0) is sent once per
+     * totals pass sequence, not on every pass — and the failure is cached for
+     * later requests, for at most an hour.
+     */
+    public function testVerifyAddressRemembersAnUnverifiableAddress()
+    {
+        $this->configureVerifyAddressScopeConfig('86400');
         $this->cacheType->method('load')->willReturn(false);
         $this->setUpPassThroughDataObject();
         $this->serializer->method('serialize')->willReturnCallback(fn($v) => json_encode($v));
 
-        $verifyResponse = $this->buildVerifyAddressResponse([
-            'ErrNumber' => 0,
-            'Address1' => 'X',
-            'Address2' => '',
-            'City' => 'Y',
-            'State' => 'NY',
-            'Zip5' => '10001',
-            'Zip4' => '',
-        ]);
-        $this->mockSoapClient->expects($this->exactly(2))
-            ->method('verifyAddress')
-            ->willReturnOnConsecutiveCalls(
-                $this->throwException(new \SoapFault('SOAP-ERROR', 'transient')),
-                $verifyResponse
-            );
+        $saved = [];
+        $this->cacheType->method('save')->willReturnCallback(function ($data, $key, $tags, $lifetime) use (&$saved) {
+            $saved[] = [$tags, $lifetime];
+            return true;
+        });
+        $this->mockSoapClient->expects($this->once())->method('verifyAddress')->willReturn(
+            $this->buildVerifyAddressResponse(['ErrNumber' => 97, 'ErrDescription' => 'Address not found'])
+        );
 
-        $result = $this->api->verifyAddress([
-            'Address1' => 'X', 'Address2' => '', 'City' => 'Y', 'State' => 'NY', 'Zip5' => '10001', 'Zip4' => '',
-        ]);
+        $this->assertFalse($this->api->verifyAddress(self::VERIFY_INPUT));
+        $this->assertFalse($this->api->verifyAddress(self::VERIFY_INPUT));
+        $this->assertFalse($this->api->verifyAddress(['City' => ' nowhere '] + self::VERIFY_INPUT));
 
-        $this->assertIsArray($result);
-        $this->assertSame('X', $result['Address1']);
+        $this->assertSame([[['taxcloud_address'], 3600]], $saved);
+    }
+
+    /**
+     * C3.6: a failure for one address does not stop another from being
+     * verified.
+     */
+    public function testVerifyAddressFailureDoesNotAffectAnotherAddress()
+    {
+        $this->configureVerifyAddressScopeConfig('0');
+        $this->cacheType->method('load')->willReturn(false);
+        $this->setUpPassThroughDataObject();
+
+        $calls = 0;
+        $this->mockSoapClient->method('verifyAddress')->willReturnCallback(function ($params) use (&$calls) {
+            $calls++;
+            return $params['zip5'] === '10001'
+                ? $this->buildVerifyAddressResponse(['ErrNumber' => 97, 'ErrDescription' => 'Address not found'])
+                : $this->buildVerifyAddressResponse([
+                    'ErrNumber' => 0, 'Address1' => '350 5TH AVE', 'Address2' => '', 'City' => 'NEW YORK',
+                    'State' => 'NY', 'Zip5' => '10118', 'Zip4' => '0110',
+                ]);
+        });
+
+        $this->assertFalse($this->api->verifyAddress(self::VERIFY_INPUT));
+        $good = ['Address1' => '350 5th Ave', 'City' => 'New York', 'Zip5' => '10118'] + self::VERIFY_INPUT;
+        $this->assertSame('0110', $this->api->verifyAddress($good)['Zip4']);
+        $this->assertSame('0110', $this->api->verifyAddress($good)['Zip4']);
+        $this->assertSame(2, $calls);
+    }
+
+    /**
+     * C3.7: an observer of taxcloud_verify_address_before that edits the
+     * request must not stop the answer from being reused: the entry is keyed on
+     * the address as entered, for both the read and the save.
+     */
+    public function testVerifyAddressReusesTheAnswerWhenAnObserverEditsTheRequest()
+    {
+        $this->configureVerifyAddressScopeConfig('3600');
+        $this->setUpPassThroughDataObject();
+        $storage = [];
+        $this->cacheType->method('load')->willReturnCallback(function ($k) use (&$storage) {
+            return $storage[$k] ?? false;
+        });
+        $this->cacheType->method('save')->willReturnCallback(function ($data, $key) use (&$storage) {
+            $storage[$key] = $data;
+            return true;
+        });
+        $this->serializer->method('serialize')->willReturnCallback(fn($v) => json_encode($v));
+        $this->serializer->method('unserialize')->willReturnCallback(fn($v) => json_decode($v, true));
+        $this->eventManager->method('dispatch')->willReturnCallback(function ($name, array $data) {
+            if ($name === 'taxcloud_verify_address_before') {
+                $data['obj']->setParams(['address2' => 'SUITE 1'] + $data['obj']->getParams());
+            }
+        });
+        $this->mockSoapClient->expects($this->once())->method('verifyAddress')->willReturn(
+            $this->buildVerifyAddressResponse([
+                'ErrNumber' => 0, 'Address1' => '12345 NOWHERE RD', 'Address2' => 'SUITE 1', 'City' => 'NOWHERE',
+                'State' => 'NY', 'Zip5' => '10001', 'Zip4' => '0001',
+            ])
+        );
+
+        $this->api->verifyAddress(self::VERIFY_INPUT);
+        // A later request: a fresh Api over the same cache storage.
+        $this->setUp();
+        $this->configureVerifyAddressScopeConfig('3600');
+        $this->setUpPassThroughDataObject();
+        $this->cacheType->method('load')->willReturnCallback(function ($k) use (&$storage) {
+            return $storage[$k] ?? false;
+        });
+        $this->serializer->method('unserialize')->willReturnCallback(fn($v) => json_decode($v, true));
+        $this->mockSoapClient->expects($this->never())->method('verifyAddress');
+
+        $this->assertSame('0001', $this->api->verifyAddress(self::VERIFY_INPUT)['Zip4']);
     }
 
     private function configureVerifyAddressScopeConfig(string $cacheLifetime): void
