@@ -44,6 +44,7 @@ class RefundTest extends TestCase
     {
         $order = $this->createMock(\Magento\Sales\Model\Order::class);
         $order->method('getStoreId')->willReturn(self::ORDER_STORE_ID);
+        $order->method('getIncrementId')->willReturn('100000077');
         $order->method('getData')->willReturnCallback(static function ($key) use ($orderData) {
             return $orderData[$key] ?? null;
         });
@@ -170,7 +171,11 @@ class RefundTest extends TestCase
 
         (new Refund($this->buildConfig('1', '0'), $tcapi, $logger))->execute($observer);
 
-        $this->assertStringContainsString('outcome: ' . $outcome . ', rule "Wholesale"', implode("\n", $messages));
+        // Named by the order: the credit memo has no number yet at this point.
+        $this->assertStringContainsString(
+            'Skipping returnOrder for order 100000077 (outcome: ' . $outcome . ', rule "Wholesale")',
+            implode("\n", $messages)
+        );
     }
 
     /**

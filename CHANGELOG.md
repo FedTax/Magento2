@@ -45,6 +45,8 @@ A bugfix release. Run `bin/magento setup:upgrade` after updating, and in product
   - Two lines with one label were priced as one. TaxCloud was asked about only one of them, and the other kept whatever tax it already carried.
   - Every line now gets a label of its own before it is priced, so each one gets its own tax, on both V1 SOAP and V3 REST. When two lines arrived sharing a label, the log names them.
 
+- **The log line for a credit memo not reported to TaxCloud named no credit memo.** It read "Skipping returnOrder for creditmemo" followed by a blank, because the credit memo has no number yet at that point. It now names the order.
+
 ### Added
 
 - **Line tax checks in the log.** Each time a cart is priced, one line at Basic logging lists every product's price, quantity and tax, the shipping tax, and where the figures came from: a live TaxCloud answer, the cached answer, Magento's fallback rates, or no lookup.

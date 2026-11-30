@@ -99,10 +99,11 @@ class Refund implements ObserverInterface
         // An order kept from TaxCloud was never sent there, so there is
         // nothing to reverse — a Returned call here would reference an order
         // TaxCloud has no record of.
+        // The credit memo has no number yet when this runs, so name the order.
         $order = $creditmemo->getOrder();
         if (!$this->reportingPolicy->isReported($order)) {
             $this->tclogger->info(
-                'Skipping returnOrder for creditmemo ' . $creditmemo->getIncrementId()
+                'Skipping returnOrder for order ' . $order->getIncrementId()
                 . ' (' . $this->reportingPolicy->describe($order) . ')'
             );
             return;
