@@ -74,7 +74,7 @@ marked *conditional* only appear once a related setting is turned on.
 | [API ID](#api-id) | Text | — | Your TaxCloud API ID (conditional) |
 | [API Key](#api-key-v1-soap) | Text | — | Your TaxCloud API Key (conditional) |
 | [API Key](#api-key-v3-rest) (V3) | Password | — | Key from Developer → API (conditional) |
-| [Connection ID](#connection-id) | Text | — | UUID from Integrations → Custom API (conditional) |
+| [Connection ID](#connection-id) | Text | — | UUID from your connection's API Credentials tab (conditional) |
 | [Verify Credentials](#verify-credentials) | Button | — | — |
 | [Diagnostics](#diagnostics) | Button | — | — |
 | [Guest Customer ID](#guest-customer-id) | Text | `-1` | Any identifier |
@@ -191,7 +191,9 @@ upgrade happened.
 
 **Type:** Text · **Default:** — · **Shown when:** API Type is `V1 SOAP (legacy)`
 
-Your TaxCloud API login ID, from your TaxCloud account. Required for V1 SOAP.
+Your TaxCloud API login ID, from your TaxCloud account. In your TaxCloud
+dashboard it is the **API Login ID** in the **API v1** card on your
+connection's **API Credentials** tab. Required for V1 SOAP.
 
 ---
 
@@ -227,8 +229,9 @@ dots once saved.
 
 **Type:** Text · **Default:** — · **Shown when:** API Type is `V3 REST`
 
-The identifier of your Custom API connection, found in your TaxCloud dashboard
-under *Integrations → Custom API*. It looks like
+The identifier of your Magento or Custom API connection, found in your
+TaxCloud dashboard under *Integrations*: open the connection, then the
+**API Credentials** tab. It is in the **API v3** card and looks like
 `25eb9b97-5acb-492d-b720-c03e79cf715a`.
 
 Required for V3 REST.

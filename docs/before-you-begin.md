@@ -44,8 +44,10 @@ already in hand, that is the one you want. See
 
     In your TaxCloud dashboard:
 
-    - **Connection ID** — *Integrations → Custom API*. A long identifier that
-      looks like `25eb9b97-5acb-492d-b720-c03e79cf715a`. Required.
+    - **Connection ID** — *Integrations*, then your Magento or Custom API
+      connection, then the **API Credentials** tab. It is in the **API v3** card.
+      A long identifier that looks like `25eb9b97-5acb-492d-b720-c03e79cf715a`.
+      Required.
     - **API Key** — *Developer → API*. Optional. Skip it unless you already have
       V1 credentials you would rather not use.
 
@@ -57,7 +59,9 @@ already in hand, that is the one you want. See
 
 === "V1 SOAP (existing integrations)"
 
-    - **API ID** and **API Key** — the pair from your TaxCloud account.
+    - **API ID** and **API Key** — the pair from your TaxCloud account. On your
+      connection's **API Credentials** tab they are in the **API v1** card, where
+      the API ID is labeled **API Login ID**.
 
     These still work, and they also work if you later move to V3 REST: the
     extension exchanges them for you.
