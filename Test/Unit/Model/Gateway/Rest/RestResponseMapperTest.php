@@ -12,6 +12,7 @@ namespace Taxcloud\Magento2\Test\Unit\Model\Gateway\Rest;
 use PHPUnit\Framework\TestCase;
 use Taxcloud\Magento2\Model\Api;
 use Taxcloud\Magento2\Model\Gateway\Rest\RestResponseMapper;
+use Taxcloud\Magento2\Model\RetailDeliveryFee\FeeService;
 
 /**
  * v3 response mapping onto the transport-unaware output contracts: lookup tax
@@ -63,6 +64,36 @@ class RestResponseMapperTest extends TestCase
 
         $this->assertSame(['code-a' => 2.0], $result[Api::ITEM_TYPE_PRODUCT]);
         $this->assertSame(0, $result[Api::ITEM_TYPE_SHIPPING]);
+    }
+
+    /**
+     * TaxCloud echoes the Colorado Retail Delivery Fee line. It maps to no
+     * product and its tax stays out of sales tax, so it is skipped without the
+     * unknown-line warning, while a line matching nothing still warns.
+     */
+    public function testApplyCartTaxSkipsTheFeeLineWithoutWarning()
+    {
+        $warnings = [];
+        $logger = $this->createStub(\Psr\Log\LoggerInterface::class);
+        $logger->method('warning')->willReturnCallback(static function ($message) use (&$warnings) {
+            $warnings[] = $message;
+        });
+
+        $result = $this->emptyResult();
+        (new RestResponseMapper($logger))->applyCartTax(
+            [
+                ['index' => 0, 'itemId' => 'sku-1', 'tax' => ['amount' => 0.75]],
+                ['index' => 1, 'itemId' => 'shipping', 'tax' => ['amount' => 0.0]],
+                ['index' => 2, 'itemId' => FeeService::ITEM_ID, 'tax' => ['amount' => 0.02]],
+                ['index' => 7, 'itemId' => 'sku-7', 'tax' => ['amount' => 1.0]],
+            ],
+            [0 => 'code-a'],
+            $result
+        );
+
+        $this->assertSame(['code-a' => 0.75], $result[Api::ITEM_TYPE_PRODUCT]);
+        $this->assertSame(0.0, $result[Api::ITEM_TYPE_SHIPPING]);
+        $this->assertSame(['v3 cart response line with unknown index 7 skipped'], $warnings);
     }
 
     public function testExtractCartReturnsFirstCartOrNull()

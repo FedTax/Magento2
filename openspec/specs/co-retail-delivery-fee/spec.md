@@ -80,6 +80,10 @@ Any tax returned by TaxCloud against the fee line SHALL be ignored and SHALL NOT
 - **WHEN** the lookup response includes the fee line among its response lines
 - **THEN** no product or shipping line's tax amount is affected by it
 
+#### Scenario: Echoed fee line is not reported as unknown
+- **WHEN** a V3 REST lookup response includes the fee line among its response lines
+- **THEN** the line is skipped without a warning, as on V1 SOAP, and a response line matching no request line is still logged as a warning
+
 ### Requirement: Fee is presented as its own labeled total
 
 When the fee applies, a total segment labeled "Colorado Retail Delivery Fee" SHALL appear on cart totals, checkout totals, the customer order view, the admin order view, order and invoice emails, and printed/PDF documents, showing the charged amount. When the fee does not apply, no such segment SHALL appear anywhere.

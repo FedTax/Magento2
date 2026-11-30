@@ -47,6 +47,8 @@ A bugfix release. Run `bin/magento setup:upgrade` after updating, and in product
 
 - **The log line for a credit memo not reported to TaxCloud named no credit memo.** It read "Skipping returnOrder for creditmemo" followed by a blank, because the credit memo has no number yet at that point. It now names the order.
 
+- **On V3 REST, every tax lookup for a Colorado cart carrying the Retail Delivery Fee logged a warning about an unknown line.** TaxCloud returns the fee line in its answer, and nothing was matched to it. No amount was affected. The fee line is now skipped without a warning, as on V1 SOAP.
+
 ### Added
 
 - **Line tax checks in the log.** Each time a cart is priced, one line at Basic logging lists every product's price, quantity and tax, the shipping tax, and where the figures came from: a live TaxCloud answer, the cached answer, Magento's fallback rates, or no lookup.
