@@ -25,6 +25,7 @@
   <event name="sales_model_service_quote_submit_before">
     <observer name="taxcloudRecordCertificate" instance="Taxcloud\Magento2\Observer\Sales\RecordCertificate"/>
     <observer name="taxcloudPersistRdf" instance="Taxcloud\Magento2\Observer\Sales\PersistRetailDeliveryFee"/>
+    <observer name="taxcloudPersistTaxDestination" instance="Taxcloud\Magento2\Observer\Sales\PersistTaxDestination"/>
     <!--
       Same event, different job: the certificate record needs both quote and
       order in hand, this one needs the quote's transient collector mark, which
@@ -32,6 +33,11 @@
       request, which is why they share this hook.
     -->
     <observer name="taxcloudVerifyTaxCollector" instance="Taxcloud\Magento2\Observer\Sales\VerifyTaxCollector"/>
+    <!--
+      Log-only: the order's tax against its lines' tax plus shipping tax, while
+      the converted order and the quote's collector mark are both in hand.
+    -->
+    <observer name="taxcloudVerifyLineTaxTotals" instance="Taxcloud\Magento2\Observer\Sales\VerifyLineTaxTotals"/>
     <!--
       The order's processing outcome, decided once from the order rules. The
       order is numbered by now and not yet saved, so the outcome and its

@@ -26,6 +26,7 @@ use Magento\Tax\Api\TaxCalculationInterface;
 use Psr\Log\LoggerInterface;
 use Psr\Log\NullLogger;
 use Taxcloud\Magento2\Model\CompositeItemResolver;
+use Taxcloud\Magento2\Model\LineTax\LookupSource;
 
 /**
  * Computes tax using Magento's native tax engine as a fallback when a TaxCloud
@@ -109,6 +110,7 @@ class MagentoTaxFallback
     public function calculate($itemsByType, $shippingAssignment, $quote)
     {
         $this->logger->info('Falling back to Magento tax rates');
+        $quote->setData(LookupSource::QUOTE_KEY, LookupSource::MAGENTO_FALLBACK);
 
         // Reconciliation marker: a quote charged the Colorado Retail Delivery
         // Fee is falling back, so no TaxCloud lookup priced this pass and an

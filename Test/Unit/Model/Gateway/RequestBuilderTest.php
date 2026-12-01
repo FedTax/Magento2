@@ -21,10 +21,10 @@ use PHPUnit\Framework\Attributes\DataProvider;
 use PHPUnit\Framework\TestCase;
 use Psr\Log\NullLogger;
 use Taxcloud\Magento2\Model\Address\EstimateAddress;
+use Taxcloud\Magento2\Model\Address\TaxDestination;
 use Taxcloud\Magento2\Model\Config\TaxcloudConfig;
 use Taxcloud\Magento2\Model\Gateway\RequestBuilder;
 use Taxcloud\Magento2\Model\ProductTicService;
-use Taxcloud\Magento2\Model\RefundDistributor;
 
 /**
  * Covers the request payload assembly extracted from Model\Api: origin/
@@ -39,7 +39,6 @@ class RequestBuilderTest extends TestCase
     private $scopeConfig;
     private $regionFactory;
     private $productTicService;
-    private $refundDistributor;
     private $feeService;
     private RequestBuilder $builder;
 
@@ -53,7 +52,6 @@ class RequestBuilderTest extends TestCase
         $this->scopeConfig = $this->createMock(ScopeConfigInterface::class);
         $this->regionFactory = $this->createMock(RegionFactory::class);
         $this->productTicService = $this->createMock(ProductTicService::class);
-        $this->refundDistributor = $this->createMock(RefundDistributor::class);
         $this->feeService = $this->createMock(\Taxcloud\Magento2\Model\RetailDeliveryFee\FeeService::class);
 
         $this->builder = new RequestBuilder(
@@ -61,7 +59,6 @@ class RequestBuilderTest extends TestCase
             $this->scopeConfig,
             $this->regionFactory,
             $this->productTicService,
-            $this->refundDistributor,
             $this->feeService,
             new NullLogger(),
             new \Taxcloud\Magento2\Model\Address\TaxAddressResolver()
@@ -527,7 +524,6 @@ class RequestBuilderTest extends TestCase
             $this->scopeConfig,
             $this->regionFactory,
             $this->productTicService,
-            $this->refundDistributor,
             $this->feeService,
             $logger,
             new \Taxcloud\Magento2\Model\Address\TaxAddressResolver()
@@ -1114,50 +1110,237 @@ class RequestBuilderTest extends TestCase
         $this->assertSame([], $return['cartItems']);
     }
 
-    public function testBuildReturnCartItemsSkipsOnDistributorSkip()
+    /**
+     * A credit memo stubbed for the return-cart decision. Every order item is
+     * listed, as Magento does — a row not being refunded carries qty 0.
+     *
+     * @param array $creditItems credit memo item mocks
+     * @param array $amounts shipping, grandTotal, adjustmentPositive,
+     *                       adjustmentNegative, tax, rdf, orderTax
+     */
+    private function returnMemo(array $creditItems, array $amounts = [])
     {
+        $amounts += [
+            'shipping' => 0.0, 'grandTotal' => 0.0, 'adjustmentPositive' => 0.0,
+            'adjustmentNegative' => 0.0, 'tax' => 0.0, 'rdf' => 0.0, 'orderTax' => 7.40,
+        ];
         $order = $this->createMock(Order::class);
-        $order->method('getBaseTaxAmount')->willReturn(0.0);
+        $order->method('getBaseTaxAmount')->willReturn($amounts['orderTax']);
 
-        $creditmemo = $this->createMock(\Magento\Sales\Model\Order\Creditmemo::class);
+        $creditmemo = $this->getMockBuilder(\Taxcloud\Magento2\Test\Unit\Double\CreditmemoDouble::class)
+            ->onlyMethods([
+                'getOrder', 'getAllItems', 'getShippingAmount', 'getBaseGrandTotal',
+                'getBaseAdjustmentPositive', 'getBaseAdjustmentNegative', 'getBaseTaxAmount',
+                'getBaseTaxcloudRdfAmount',
+            ])
+            ->getMock();
         $creditmemo->method('getOrder')->willReturn($order);
-        $creditmemo->method('getAllItems')->willReturn([]);
-        $creditmemo->method('getShippingAmount')->willReturn(0.0);
-        $creditmemo->method('getBaseGrandTotal')->willReturn(3.0);
+        $creditmemo->method('getAllItems')->willReturn($creditItems);
+        $creditmemo->method('getShippingAmount')->willReturn($amounts['shipping']);
+        $creditmemo->method('getBaseGrandTotal')->willReturn($amounts['grandTotal']);
+        $creditmemo->method('getBaseAdjustmentPositive')->willReturn($amounts['adjustmentPositive']);
+        $creditmemo->method('getBaseAdjustmentNegative')->willReturn($amounts['adjustmentNegative']);
+        $creditmemo->method('getBaseTaxAmount')->willReturn($amounts['tax']);
+        $creditmemo->method('getBaseTaxcloudRdfAmount')->willReturn($amounts['rdf']);
 
-        $this->refundDistributor->method('distribute')->willReturn([
-            'action' => RefundDistributor::ACTION_SKIP,
-            'cartItems' => [],
-            'reason' => 'nothing to distribute',
-        ]);
-
-        $return = $this->builder->buildReturnCartItems($creditmemo);
-
-        $this->assertTrue($return['skip']);
+        return $creditmemo;
     }
 
-    public function testBuildReturnCartItemsUsesDistributedCartItems()
+    /**
+     * A credit memo item row refunding $qty units of $sku at $price.
+     */
+    private function returnRow(string $sku, $qty, $price, $discount = 0.0)
     {
-        $order = $this->createMock(Order::class);
-        $order->method('getBaseTaxAmount')->willReturn(0.0);
+        $orderItem = $this->createMock(OrderItem::class);
+        $orderItem->method('getSku')->willReturn($sku);
 
-        $creditmemo = $this->createMock(\Magento\Sales\Model\Order\Creditmemo::class);
-        $creditmemo->method('getOrder')->willReturn($order);
-        $creditmemo->method('getAllItems')->willReturn([]);
-        $creditmemo->method('getShippingAmount')->willReturn(0.0);
-        $creditmemo->method('getBaseGrandTotal')->willReturn(3.0);
+        $row = $this->createMock(\Magento\Sales\Model\Order\Creditmemo\Item::class);
+        $row->method('getQty')->willReturn($qty);
+        $row->method('getOrderItem')->willReturn($orderItem);
+        $row->method('getPrice')->willReturn($price);
+        $row->method('getDiscountAmount')->willReturn($discount);
 
-        $distributed = [['ItemID' => 'SKU-9', 'Index' => 0, 'TIC' => '20000', 'Price' => 3.0, 'Qty' => 1]];
-        $this->refundDistributor->method('distribute')->willReturn([
-            'action' => RefundDistributor::ACTION_DISTRIBUTE,
-            'cartItems' => $distributed,
-            'reason' => 'proportional',
-        ]);
+        return $row;
+    }
 
-        $return = $this->builder->buildReturnCartItems($creditmemo);
+    /**
+     * An adjustment-only memo — every row at qty 0, no shipping, an
+     * Adjustment Refund that is not the order's tax — sends nothing: skip,
+     * no lines (an empty cart would be a full return), with the reason logged
+     * at info and returned for the refund observer.
+     */
+    public function testBuildReturnCartItemsSkipsAnAdjustmentOnlyMemo()
+    {
+        $logged = [];
+        $logger = $this->createMock(\Psr\Log\LoggerInterface::class);
+        $logger->method('info')->willReturnCallback(static function ($message) use (&$logged) {
+            $logged[] = $message;
+        });
+
+        $memo = $this->returnMemo(
+            [$this->returnRow('SKU-1', 0.0, 20.0), $this->returnRow('SKU-2', 0, 15.0)],
+            ['grandTotal' => 10.0, 'adjustmentPositive' => 10.0]
+        );
+
+        $return = $this->builderWithLogger($logger)->buildReturnCartItems($memo);
+
+        $this->assertTrue($return['skip']);
+        $this->assertFalse($return['wasTaxOnlyRefund']);
+        $this->assertFalse($return['feeOnly']);
+        $this->assertSame([], $return['cartItems']);
+        $this->assertStringContainsString('adjustment refund 10.00', $return['skipReason']);
+        $this->assertStringContainsString('adjustment fee 0.00', $return['skipReason']);
+        $this->assertStringContainsString('memo tax 0.00', $return['skipReason']);
+        $this->assertCount(1, $logged);
+        $this->assertStringContainsString('nothing to return to TaxCloud', $logged[0]);
+    }
+
+    /**
+     * However large the adjustment — even all that remains on the order — an
+     * adjustment-only memo still sends nothing rather than a full return.
+     */
+    public function testBuildReturnCartItemsSkipsAnAdjustmentCoveringTheWholeOrder()
+    {
+        $memo = $this->returnMemo([], ['grandTotal' => 500.0, 'adjustmentPositive' => 500.0]);
+
+        $return = $this->builder->buildReturnCartItems($memo);
+
+        $this->assertTrue($return['skip']);
+        $this->assertSame([], $return['cartItems']);
+    }
+
+    /**
+     * Items plus an Adjustment Refund or an Adjustment Fee return the items
+     * at their refunded quantity and nothing else — no fractional line from
+     * the adjustment.
+     *
+     * @dataProvider adjustmentWithItemsProvider
+     */
+    #[DataProvider('adjustmentWithItemsProvider')]
+    public function testBuildReturnCartItemsIgnoresTheAdjustmentNextToItems(float $positive, float $negative)
+    {
+        $this->productTicService->method('getProductTic')->willReturn('20000');
+        $memo = $this->returnMemo(
+            [$this->returnRow('SKU-1', 1.0, 20.0), $this->returnRow('SKU-2', 0.0, 15.0)],
+            ['grandTotal' => 20.0 + $positive - $negative, 'adjustmentPositive' => $positive,
+             'adjustmentNegative' => $negative, 'tax' => 1.48]
+        );
+
+        $return = $this->builder->buildReturnCartItems($memo);
 
         $this->assertFalse($return['skip']);
-        $this->assertSame($distributed, $return['cartItems']);
+        $this->assertFalse($return['feeOnly']);
+        $this->assertNull($return['skipReason']);
+        $this->assertSame(
+            [['ItemID' => 'SKU-1', 'Index' => 0, 'TIC' => '20000', 'Price' => 20.0, 'Qty' => 1.0]],
+            $return['cartItems']
+        );
+    }
+
+    /**
+     * @return array<string, array{float, float}>
+     */
+    public static function adjustmentWithItemsProvider(): array
+    {
+        return [
+            'adjustment refund' => [5.0, 0.0],
+            'adjustment fee' => [0.0, 3.0],
+            'both' => [5.0, 3.0],
+        ];
+    }
+
+    /**
+     * Shipping plus an adjustment returns the shipping line at the refunded
+     * shipping amount, nothing else.
+     */
+    public function testBuildReturnCartItemsReturnsShippingOnlyNextToAnAdjustment()
+    {
+        $this->productTicService->method('getShippingTic')->willReturn('11010');
+        $memo = $this->returnMemo(
+            [$this->returnRow('SKU-1', 0.0, 20.0)],
+            ['shipping' => 4.0, 'grandTotal' => 14.0, 'adjustmentPositive' => 10.0]
+        );
+
+        $return = $this->builder->buildReturnCartItems($memo);
+
+        $this->assertFalse($return['skip']);
+        $this->assertSame(
+            [['ItemID' => 'shipping', 'Index' => 0, 'TIC' => '11010', 'Price' => 4.0, 'Qty' => 1]],
+            $return['cartItems']
+        );
+    }
+
+    /**
+     * A zero-priced item refunded next to an adjustment is still a refunded
+     * line: it is returned at $0 (no tax), neither skipped nor turned into a
+     * full return.
+     */
+    public function testBuildReturnCartItemsKeepsAZeroPricedItemNextToAnAdjustment()
+    {
+        $this->productTicService->method('getProductTic')->willReturn('20000');
+        $memo = $this->returnMemo(
+            [$this->returnRow('FREE-GIFT', 1.0, 0.0)],
+            ['grandTotal' => 10.0, 'adjustmentPositive' => 10.0]
+        );
+
+        $return = $this->builder->buildReturnCartItems($memo);
+
+        $this->assertFalse($return['skip']);
+        $this->assertCount(1, $return['cartItems']);
+        $this->assertSame('FREE-GIFT', $return['cartItems'][0]['ItemID']);
+        $this->assertSame(0.0, $return['cartItems'][0]['Price']);
+    }
+
+    /**
+     * The trailing memo after the items were refunded carries only the CO
+     * Retail Delivery Fee: no lines here (each gateway adds the fee line
+     * itself), flagged feeOnly so neither treats the empty cart as a full
+     * return.
+     */
+    public function testBuildReturnCartItemsFlagsAFeeOnlyMemo()
+    {
+        $memo = $this->returnMemo(
+            [$this->returnRow('SKU-1', 0.0, 20.0)],
+            ['grandTotal' => 0.31, 'rdf' => 0.31]
+        );
+
+        $return = $this->builder->buildReturnCartItems($memo);
+
+        $this->assertFalse($return['skip']);
+        $this->assertTrue($return['feeOnly']);
+        $this->assertFalse($return['wasTaxOnlyRefund']);
+        $this->assertSame([], $return['cartItems']);
+    }
+
+    /**
+     * A tax-only refund on a fee-bearing order stays a tax-only refund: the
+     * full return already reverses the fee.
+     */
+    public function testBuildReturnCartItemsPrefersTaxOnlyOverFeeOnly()
+    {
+        $memo = $this->returnMemo([], ['grandTotal' => 7.40, 'rdf' => 0.31, 'orderTax' => 7.40]);
+
+        $return = $this->builder->buildReturnCartItems($memo);
+
+        $this->assertTrue($return['wasTaxOnlyRefund']);
+        $this->assertFalse($return['feeOnly']);
+        $this->assertFalse($return['skip']);
+    }
+
+    /**
+     * Normally an empty cart takes no fee line (the no-cart-items flag carries
+     * the fee instead); a fee-only memo gets exactly the one fee line.
+     */
+    public function testAppendReturnedRdfLineAddsTheFeeToAnEmptyCartOnlyForAFeeOnlyMemo()
+    {
+        $this->feeService->method('getTic')->willReturn('11098');
+        $memo = $this->returnMemo([], ['rdf' => 0.31]);
+
+        $this->assertSame([], $this->builder->appendReturnedRdfLine([], $memo));
+        $this->assertSame(
+            [['ItemID' => 'co-rdf', 'Index' => 0, 'TIC' => '11098', 'Price' => 0.31, 'Qty' => 1]],
+            $this->builder->appendReturnedRdfLine([], $memo, true)
+        );
     }
 
     public function testBuildExemptLookupParams()
@@ -1224,5 +1407,90 @@ class RequestBuilderTest extends TestCase
         $cartItems = $this->builder->buildCartItemsFromOrder($order);
 
         $this->assertSame([self::LONG_SKU_ID], array_column($cartItems, 'ItemID'));
+    }
+
+    // ─── The destination an order was taxed at ───────────────────────────────
+
+    /**
+     * An order whose shipping address is the ZIP5 as typed, carrying the
+     * verified ZIP+4 destination its checkout lookup was priced at.
+     */
+    private function orderTaxedAt(?string $taxedJson)
+    {
+        $address = $this->createMock(OrderAddress::class);
+        $address->method('getPostcode')->willReturn('98501');
+        $address->method('getCountryId')->willReturn('US');
+        $address->method('getStreet')->willReturn(['1 main st']);
+        $address->method('getCity')->willReturn('olympia');
+        $address->method('getRegionCode')->willReturn('WA');
+
+        $order = $this->createMock(Order::class);
+        $order->method('getIncrementId')->willReturn('100000077');
+        $order->method('getShippingAddress')->willReturn($address);
+        $order->method('getData')->willReturnCallback(
+            fn($key = '') => $key === TaxDestination::FIELD ? $taxedJson : null
+        );
+
+        return $order;
+    }
+
+    public function testAnOrderIsFiledWhereItsLookupTaxedIt()
+    {
+        $taxed = [
+            'Address1' => '1 MAIN ST', 'Address2' => '', 'City' => 'OLYMPIA', 'State' => 'WA',
+            'Zip5' => '98501', 'Zip4' => '1234',
+        ];
+        $order = $this->orderTaxedAt(TaxDestination::encode($taxed));
+
+        $this->assertSame($taxed, $this->builder->buildDestinationFromOrder($order));
+        $this->assertTrue($this->builder->hasTaxedDestination($order));
+    }
+
+    public function testWithoutARecordTheOrderAddressIsUsed()
+    {
+        $order = $this->orderTaxedAt(null);
+
+        $destination = $this->builder->buildDestinationFromOrder($order);
+
+        $this->assertSame('1 main st', $destination['Address1']);
+        $this->assertSame('98501', $destination['Zip5']);
+        $this->assertFalse($this->builder->hasTaxedDestination($order));
+    }
+
+    public function testAnUnreadableRecordFallsBackToTheOrderAddress()
+    {
+        $order = $this->orderTaxedAt('{not json');
+
+        $this->assertSame('1 main st', $this->builder->buildDestinationFromOrder($order)['Address1']);
+        $this->assertFalse($this->builder->hasTaxedDestination($order));
+    }
+
+    public function testACanadianRecordIsOnlyUsedWhereCanadaIsAllowed()
+    {
+        $order = $this->orderTaxedAt(TaxDestination::encode([
+            'Address1' => '1 Rue', 'City' => 'Montreal', 'State' => 'QC', 'Country' => 'CA', 'PostalCode' => 'H2X 1Y4',
+        ]));
+
+        $this->assertFalse($this->builder->hasTaxedDestination($order));
+        $this->assertTrue($this->builder->hasTaxedDestination($order, true));
+        $this->assertSame('H2X 1Y4', $this->builder->buildDestinationFromOrder($order, true)['PostalCode']);
+        $this->assertSame('98501', $this->builder->buildDestinationFromOrder($order)['Zip5']);
+    }
+
+    public function testTheLogSaysTheOrderIsFiledWhereItWasTaxed()
+    {
+        $order = $this->orderTaxedAt(TaxDestination::encode([
+            'Address1' => '1 MAIN ST', 'City' => 'OLYMPIA', 'State' => 'WA', 'Zip5' => '98501', 'Zip4' => '1234',
+        ]));
+        $logger = $this->createMock(\Psr\Log\LoggerInterface::class);
+        $logger->expects($this->once())
+            ->method('info')
+            ->with($this->logicalAnd(
+                $this->stringContains('100000077'),
+                $this->stringContains('shipping address'),
+                $this->stringContains('as taxed at checkout')
+            ));
+
+        $this->builderWithLogger($logger)->buildDestinationFromOrder($order);
     }
 }

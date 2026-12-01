@@ -255,20 +255,6 @@ class ResultCacheTest extends TestCase
         $this->cache()->saveLookup($params, ['product' => [], 'shipping' => 0], []);
     }
 
-    public function testSaveAddressPersistsUnderAddressTag()
-    {
-        $params = ['zip5' => '95014'];
-        $expectedKey = (new CacheKeyBuilder())->forAddress($params);
-        $this->config->method('getCacheLifetime')->willReturn(600);
-        $this->serializer->method('serialize')->willReturn('blob');
-
-        $this->cacheType->expects($this->once())
-            ->method('save')
-            ->with('blob', $expectedKey, ['taxcloud_address'], 600);
-
-        $this->cache()->saveAddress($params, ['City' => 'CUPERTINO']);
-    }
-
     /**
      * Rates change on a calendar-day boundary in the jurisdiction (rate updates,
      * sales-tax holidays) and the payload hash cannot see that, so the default
@@ -307,20 +293,207 @@ class ResultCacheTest extends TestCase
         $this->cache()->saveLookup(['cartItems' => []], ['product' => [], 'shipping' => 0], []);
     }
 
+    private const ADDRESS = [
+        'Address1' => '100 Main St', 'Address2' => '', 'City' => 'Bronx',
+        'State' => 'NY', 'Zip5' => '10451', 'Zip4' => '',
+    ];
+    private const VERIFIED = [
+        'Address1' => '100 MAIN ST', 'Address2' => '', 'City' => 'BRONX',
+        'State' => 'NY', 'Zip5' => '10451', 'Zip4' => '1234',
+    ];
+
     /**
-     * VerifyAddress results carry no day boundary, so they keep the full
-     * configured lifetime.
+     * Back the cache frontend with an array and a JSON serializer, recording
+     * every save into $saves as [key, tags, lifetime].
      */
-    public function testSaveAddressIsNotCappedAtMidnight()
+    private function inMemoryBackend(array &$storage, array &$saves): void
     {
+        $this->cacheType->method('load')->willReturnCallback(function ($key) use (&$storage) {
+            return $storage[$key] ?? false;
+        });
+        $this->cacheType->method('save')->willReturnCallback(
+            function ($data, $key, $tags, $lifetime) use (&$storage, &$saves) {
+                $storage[$key] = $data;
+                $saves[] = [$key, $tags, $lifetime];
+                return true;
+            }
+        );
+        $this->serializer->method('serialize')->willReturnCallback('json_encode');
+        $this->serializer->method('unserialize')->willReturnCallback(static function ($raw) {
+            return json_decode($raw, true);
+        });
+    }
+
+    public function testVerificationMissReturnsNull()
+    {
+        $storage = $saves = [];
+        $this->inMemoryBackend($storage, $saves);
+        $this->config->method('getCacheLifetime')->willReturn(3600);
+
+        $this->assertNull($this->cache()->getVerification('soap', 'api-1', self::ADDRESS, 1));
+    }
+
+    /**
+     * A verified address keeps the full configured lifetime: it carries no
+     * day boundary.
+     */
+    public function testVerifiedAddressIsStoredForTheFullLifetimeUnderTheAddressTag()
+    {
+        $storage = $saves = [];
+        $this->inMemoryBackend($storage, $saves);
         $this->config->method('getCacheLifetime')->willReturn(86400);
+
+        $this->cache()->saveVerification('soap', 'api-1', self::ADDRESS, self::VERIFIED, 1);
+
+        $this->assertCount(1, $saves);
+        $this->assertSame(
+            (new CacheKeyBuilder())->forVerification('soap', 'api-1', self::ADDRESS, '1'),
+            $saves[0][0]
+        );
+        $this->assertSame(['taxcloud_address'], $saves[0][1]);
+        $this->assertSame(86400, $saves[0][2]);
+        // A fresh instance (a later request) reads it back from the cache.
+        $this->assertSame(self::VERIFIED, $this->cache()->getVerification('soap', 'api-1', self::ADDRESS, 1));
+    }
+
+    /**
+     * A definitive failure survives into later requests as a known failure —
+     * false, not a miss — for at most an hour.
+     */
+    public function testDefinitiveFailureIsStoredForAtMostAnHour()
+    {
+        $storage = $saves = [];
+        $this->inMemoryBackend($storage, $saves);
+        $this->config->method('getCacheLifetime')->willReturn(86400);
+
+        $ttl = $this->cache()->saveVerificationFailure('rest', 'conn-1', self::ADDRESS, true, 1);
+
+        $this->assertSame(ResultCache::VERIFY_FAILURE_MAX_TTL, $ttl);
+        $this->assertCount(1, $saves);
+        $this->assertSame(['taxcloud_address'], $saves[0][1]);
+        $this->assertSame(3600, $saves[0][2]);
+        $this->assertFalse($this->cache()->getVerification('rest', 'conn-1', self::ADDRESS, 1));
+    }
+
+    public function testDefinitiveFailureKeepsAShorterConfiguredLifetime()
+    {
+        $storage = $saves = [];
+        $this->inMemoryBackend($storage, $saves);
+        $this->config->method('getCacheLifetime')->willReturn(300);
+
+        $this->assertSame(300, $this->cache()->saveVerificationFailure('soap', 'api-1', self::ADDRESS, true, 1));
+        $this->assertSame(300, $saves[0][2]);
+    }
+
+    /**
+     * A transient failure (timeout, server error) may not repeat on the next
+     * request, so it is never written to the cache — but the current request
+     * does not try again.
+     */
+    public function testTransientFailureIsHeldInMemoryOnly()
+    {
+        $storage = $saves = [];
+        $this->inMemoryBackend($storage, $saves);
+        $this->config->method('getCacheLifetime')->willReturn(86400);
+        $cache = $this->cache();
+
+        $this->assertSame(0, $cache->saveVerificationFailure('soap', 'api-1', self::ADDRESS, false, 1));
+
+        $this->assertSame([], $saves);
+        $this->assertFalse($cache->getVerification('soap', 'api-1', self::ADDRESS, 1));
+        $this->assertNull($this->cache()->getVerification('soap', 'api-1', self::ADDRESS, 1));
+    }
+
+    /**
+     * Within one request every outcome is reused even with Cache Lifetime 0,
+     * and nothing is written to the cache.
+     */
+    public function testOutcomesAreReusedWithinTheRequestWhenCachingIsOff()
+    {
+        $this->config->method('getCacheLifetime')->willReturn(0);
+        $this->cacheType->expects($this->never())->method('save');
+        $this->cacheType->expects($this->never())->method('load');
+        $cache = $this->cache();
+
+        $cache->saveVerification('soap', 'api-1', self::ADDRESS, self::VERIFIED, 1);
+        $this->assertSame(0, $cache->saveVerificationFailure('soap', 'api-1', ['Zip5' => '00000'] + self::ADDRESS, true, 1));
+
+        $this->assertSame(self::VERIFIED, $cache->getVerification('soap', 'api-1', self::ADDRESS, 1));
+        $this->assertFalse($cache->getVerification('soap', 'api-1', ['Zip5' => '00000'] + self::ADDRESS, 1));
+    }
+
+    public function testRememberedOutcomeIsServedWithoutReadingTheCache()
+    {
+        $this->config->method('getCacheLifetime')->willReturn(3600);
         $this->serializer->method('serialize')->willReturn('blob');
+        $this->cacheType->expects($this->never())->method('load');
+        $cache = $this->cache();
 
-        $this->cacheType->expects($this->once())
-            ->method('save')
-            ->with('blob', $this->anything(), ['taxcloud_address'], 86400);
+        $cache->saveVerification('soap', 'api-1', self::ADDRESS, self::VERIFIED, 1);
 
-        $this->cache()->saveAddress(['zip5' => '95014'], ['City' => 'CUPERTINO']);
+        $this->assertSame(self::VERIFIED, $cache->getVerification('soap', 'api-1', self::ADDRESS, 1));
+    }
+
+    /**
+     * Every outcome is per store: a failure remembered for one store is not
+     * served to another, whose account or settings may differ.
+     */
+    public function testOutcomesAreKeptPerStore()
+    {
+        $this->config->method('getCacheLifetime')->willReturn(0);
+        $cache = $this->cache();
+
+        $cache->saveVerificationFailure('soap', 'api-1', self::ADDRESS, true, 1);
+
+        $this->assertNull($cache->getVerification('soap', 'api-1', self::ADDRESS, 2));
+    }
+
+    public function testStoreObjectAndStoreIdShareOneEntry()
+    {
+        $this->config->method('getCacheLifetime')->willReturn(0);
+        $store = $this->createMock(\Magento\Store\Api\Data\StoreInterface::class);
+        $store->method('getId')->willReturn(3);
+        $cache = $this->cache();
+
+        $cache->saveVerification('rest', 'conn-1', self::ADDRESS, self::VERIFIED, $store);
+
+        $this->assertSame(self::VERIFIED, $cache->getVerification('rest', 'conn-1', self::ADDRESS, '3'));
+    }
+
+    /**
+     * Long-running processes (cron, queue consumers) keep one instance: the
+     * in-memory list is capped and drops its oldest entry first.
+     */
+    public function testInMemoryOutcomesAreCappedOldestFirst()
+    {
+        $this->config->method('getCacheLifetime')->willReturn(0);
+        $cache = $this->cache();
+        $address = static function (int $i): array {
+            return ['Address1' => $i . ' Main St'] + self::ADDRESS;
+        };
+
+        for ($i = 0; $i <= ResultCache::VERIFY_MEMO_LIMIT; $i++) {
+            $cache->saveVerificationFailure('soap', 'api-1', $address($i), false, 1);
+        }
+
+        $this->assertNull($cache->getVerification('soap', 'api-1', $address(0), 1), 'oldest entry dropped');
+        $this->assertFalse($cache->getVerification('soap', 'api-1', $address(1), 1));
+        $this->assertFalse($cache->getVerification('soap', 'api-1', $address(ResultCache::VERIFY_MEMO_LIMIT), 1));
+    }
+
+    /**
+     * A later success for the same address replaces a remembered transient
+     * failure.
+     */
+    public function testSuccessReplacesARememberedFailure()
+    {
+        $this->config->method('getCacheLifetime')->willReturn(0);
+        $cache = $this->cache();
+
+        $cache->saveVerificationFailure('soap', 'api-1', self::ADDRESS, false, 1);
+        $cache->saveVerification('soap', 'api-1', self::ADDRESS, self::VERIFIED, 1);
+
+        $this->assertSame(self::VERIFIED, $cache->getVerification('soap', 'api-1', self::ADDRESS, 1));
     }
 
     public function testGetLookupLifetimeIsZeroWhenCachingDisabled()
@@ -351,5 +524,98 @@ class ResultCacheTest extends TestCase
         $expected = (clone $now)->modify('tomorrow midnight')->getTimestamp() - $now->getTimestamp();
 
         $this->assertEqualsWithDelta($expected, $cache->getLookupLifetime(), 5);
+    }
+
+    /**
+     * An in-memory cache frontend and a JSON serializer, with Cache Lifetime
+     * $lifetime. Returns the storage array by reference.
+     *
+     * @return array
+     */
+    private function &wireInMemoryCache(int $lifetime): array
+    {
+        $storage = [];
+        $this->config->method('getCacheLifetime')->willReturn($lifetime);
+        $this->cacheType->method('load')->willReturnCallback(function ($key) use (&$storage) {
+            return $storage[$key]['data'] ?? false;
+        });
+        $this->cacheType->method('save')->willReturnCallback(
+            function ($data, $key, $tags = [], $ttl = null) use (&$storage) {
+                $storage[$key] = ['data' => $data, 'tags' => $tags, 'ttl' => $ttl];
+                return true;
+            }
+        );
+        $this->serializer->method('serialize')->willReturnCallback(fn($v) => json_encode($v));
+        $this->serializer->method('unserialize')->willReturnCallback(fn($v) => json_decode($v, true));
+
+        return $storage;
+    }
+
+    public function testALookupIsTheLatestForItsCartOnlyOnceMarked()
+    {
+        $this->wireInMemoryCache(3600);
+        $cache = $this->cache();
+        $params = ['apiLoginID' => 'acct', 'cartID' => '42', 'destination' => ['Zip5' => '10001']];
+
+        $this->assertFalse($cache->isLatestLookup($params), 'no record means TaxCloud may hold another lookup');
+
+        $cache->markLatestLookup($params);
+
+        $this->assertTrue($cache->isLatestLookup($params));
+    }
+
+    public function testMarkingAnotherLookupOfTheSameCartSupersedesTheFirst()
+    {
+        $this->wireInMemoryCache(3600);
+        $cache = $this->cache();
+        $zip5 = ['apiLoginID' => 'acct', 'cartID' => '42', 'destination' => ['Zip5' => '10001']];
+        $zip9 = ['apiLoginID' => 'acct', 'cartID' => '42', 'destination' => ['Zip5' => '10001', 'Zip4' => '2345']];
+        $otherCart = ['apiLoginID' => 'acct', 'cartID' => '43', 'destination' => ['Zip5' => '10001']];
+
+        $cache->markLatestLookup($zip9);
+        $cache->markLatestLookup($zip5);
+        $cache->markLatestLookup($otherCart);
+
+        $this->assertFalse($cache->isLatestLookup($zip9));
+        $this->assertTrue($cache->isLatestLookup($zip5));
+        $this->assertTrue($cache->isLatestLookup($otherCart), 'carts are tracked independently');
+    }
+
+    public function testTheLatestLookupRecordIsKeptPerAccount()
+    {
+        $this->wireInMemoryCache(3600);
+        $cache = $this->cache();
+
+        $cache->markLatestLookup(['apiLoginID' => 'acct-1', 'cartID' => '42', 'x' => 1]);
+
+        $this->assertFalse($cache->isLatestLookup(['apiLoginID' => 'acct-2', 'cartID' => '42', 'x' => 1]));
+    }
+
+    public function testTheLatestLookupRecordLivesAsLongAsTheLookupEntry()
+    {
+        $storage = &$this->wireInMemoryCache(3600);
+        $params = ['apiLoginID' => 'acct', 'cartID' => '42'];
+
+        $this->cache()->markLatestLookup($params);
+
+        $entry = $storage[(new CacheKeyBuilder())->forCartLookup('acct', '42')] ?? null;
+        $this->assertNotNull($entry);
+        $this->assertSame(['taxcloud_rates'], $entry['tags']);
+        $this->assertEqualsWithDelta(min(3600, $this->secondsUntilStoreMidnight()), $entry['ttl'], 2);
+    }
+
+    public function testNothingIsRecordedWhenCachingIsOff()
+    {
+        $this->config->method('getCacheLifetime')->willReturn(0);
+        $this->cacheType->expects($this->never())->method('save');
+
+        $this->cache()->markLatestLookup(['apiLoginID' => 'acct', 'cartID' => '42']);
+    }
+
+    public function testParamsWithoutACartIdCannotBeComparedAndCountAsTheLatest()
+    {
+        $this->wireInMemoryCache(3600);
+
+        $this->assertTrue($this->cache()->isLatestLookup(['apiLoginID' => 'acct']));
     }
 }

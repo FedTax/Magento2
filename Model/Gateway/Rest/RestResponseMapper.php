@@ -20,6 +20,7 @@ namespace Taxcloud\Magento2\Model\Gateway\Rest;
 use Psr\Log\LoggerInterface;
 use Psr\Log\NullLogger;
 use Taxcloud\Magento2\Model\Api;
+use Taxcloud\Magento2\Model\RetailDeliveryFee\FeeService;
 
 /**
  * Maps v3 REST responses back onto the shapes the rest of the module
@@ -52,8 +53,9 @@ class RestResponseMapper
      *
      * Mirrors the SOAP CartItemResponseHandler: shipping lines accumulate into
      * the shipping bucket, product lines land keyed by the quote item code the
-     * line's index maps to. Lines with an unknown index are skipped and
-     * logged — silently dropping one would zero a product's tax.
+     * line's index maps to. The Colorado Retail Delivery Fee line is skipped.
+     * Other lines with an unknown index are skipped and logged — silently
+     * dropping one would zero a product's tax.
      *
      * @param array $responseLineItems v3 CartResponse lineItems
      * @param array $indexedItems index => quote item code map from the request builder
@@ -69,8 +71,16 @@ class RestResponseMapper
             }
             $index = (int) $line['index'];
             $taxAmount = (float) $line['tax']['amount'];
+            $itemId = (string) ($line['itemId'] ?? '');
 
-            if (($line['itemId'] ?? '') === 'shipping') {
+            // The Colorado Retail Delivery Fee line is expected and routes
+            // nowhere: its tax stays out of sales tax and it maps to no
+            // product, so skip it quietly, as the SOAP handler does.
+            if ($itemId === FeeService::ITEM_ID) {
+                continue;
+            }
+
+            if ($itemId === 'shipping') {
                 $result[Api::ITEM_TYPE_SHIPPING] += $taxAmount;
             } elseif (array_key_exists($index, $indexedItems)) {
                 $result[Api::ITEM_TYPE_PRODUCT][$indexedItems[$index]] = $taxAmount;

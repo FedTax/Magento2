@@ -39,8 +39,9 @@ charged 7.15% at checkout. So the estimate can be a little higher or lower than
 the final figure.
 
 The tax the customer actually pays is always calculated at checkout, from the
-full shipping address they enter there. An estimate is never sent to TaxCloud
-as an order.
+full shipping address they enter there. An estimate is never reported to
+TaxCloud as an order: the order is reported with the tax and address it was
+charged at checkout.
 
 Canadian estimates work the same way once [Canadian tax](canadian-tax.md) is
 turned on.
@@ -126,6 +127,17 @@ jurisdiction boundaries do not follow five-digit ZIPs.
 
 Cart-page estimates are not verified: they have no street address to verify.
 
+If TaxCloud cannot verify an address, the address is used as the customer
+entered it and tax is still calculated. It is not sent for verification again
+on every checkout step. TaxCloud's answer is remembered for up to an hour, and a
+corrected address is verified straight away.
+
+The order keeps the verified address it was taxed at, and that is the address
+it is reported to TaxCloud with — not the address as the customer typed it. A
+ZIP+4 can put an address in a different city or district than its five-digit
+ZIP alone, so reporting the typed address could file the sale somewhere other
+than where it was taxed.
+
 Turn it off if another extension already validates addresses.
 
 ## Orders that are not sent
@@ -146,6 +158,14 @@ Identical requests are not re-sent. A lookup for the same cart to the same
 address is served from cache for as long as [Cache
 Lifetime](settings.md#cache-lifetime) allows — 24 hours by default. This keeps
 checkout fast when a shopper reloads or steps back and forth.
+
+With **API Type** set to **V1 SOAP (legacy)**, TaxCloud reports an order using
+the last calculation it received for that cart. So when a cart was calculated
+for a different address since its cached answer — a cart-page estimate, say —
+the extension asks TaxCloud again rather than using the cached answer. That
+keeps the calculation TaxCloud reports the same as the one the customer was
+charged. It costs at most one extra calculation, and only when a cart goes back
+to an address it was already calculated for.
 
 The consequence: after changing a TIC or your origin address, an immediate test
 may return the old figure. [Flush the TaxCloud

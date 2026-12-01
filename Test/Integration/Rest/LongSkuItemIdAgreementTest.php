@@ -29,7 +29,6 @@ use PHPUnit\Framework\Attributes\DataProvider;
 use Taxcloud\Magento2\Model\Gateway\RequestBuilder;
 use Taxcloud\Magento2\Model\Gateway\Rest\RestRequestBuilder;
 use Taxcloud\Magento2\Model\ItemIdResolver;
-use Taxcloud\Magento2\Model\RefundDistributor;
 use Taxcloud\Magento2\Test\Integration\IntegrationTestCase;
 use Taxcloud\Magento2\Test\Integration\SeededCatalogTrait;
 use Taxcloud\Magento2\Test\Integration\TestEnvironment;
@@ -145,21 +144,22 @@ class LongSkuItemIdAgreementTest extends IntegrationTestCase
             'The full-return / exempt re-create cart names different item ids than the lookup.'
         );
 
-        // Adjustment-only: no lines, no shipping, a small amount spread over
-        // what remains. Built before the full memo below takes everything.
+        // Adjustment-only: no lines, no shipping, only an Adjustment Refund.
+        // Magento refunds no tax on it, so neither API names any line — and
+        // neither sends the empty list both read as a full return. Built
+        // before the full memo below takes everything.
         $this->payInvoice($order);
         $adjustment = $this->get(CreditmemoFactory::class)->createByOrder($order, [
             'qtys' => array_fill_keys(array_map(static fn ($item) => (int) $item->getId(), $order->getAllItems()), 0),
             'shipping_amount' => 0,
             'adjustment_positive' => 1.00,
         ]);
-        $distribution = $this->get(RefundDistributor::class)->distribute($adjustment);
-        $this->assertSame(RefundDistributor::ACTION_DISTRIBUTE, $distribution['action'], $distribution['reason']);
-        $this->assertSame(
-            $lookupIds,
-            $this->productIds(array_column($distribution['cartItems'], 'ItemID')),
-            'An adjustment-only refund names different item ids than the lookup — the bundle wrapper is the usual cause.'
-        );
+        $v1Adjustment = $requestBuilder->buildReturnCartItems($adjustment);
+        $this->assertTrue($v1Adjustment['skip'], 'An adjustment-only v1 return must send nothing.');
+        $this->assertSame([], $v1Adjustment['cartItems']);
+        $v3Adjustment = $restBuilder->buildRefundItems($adjustment);
+        $this->assertTrue($v3Adjustment['skip'], 'An adjustment-only v3 refund must send nothing.');
+        $this->assertFalse($v3Adjustment['fullRefund']);
 
         $full = $this->get(CreditmemoFactory::class)->createByOrder($order, $order->getData());
         $this->assertSame(

@@ -242,6 +242,64 @@ class RetailDeliveryFeeLifecycleTest extends IntegrationTestCase
     }
 
     /**
+     * Trailing memo: every item was refunded by an earlier credit memo that
+     * did not carry the fee, so the fee comes back on a further credit memo
+     * with no items. That memo must reverse the fee line alone — not nothing
+     * (the fee would stay filed), and not the empty "return the remainder"
+     * cart (it would also return the unrefunded shipping).
+     */
+    public function testTrailingMemoReversesTheFeeLineAlone(): void
+    {
+        $order = $this->placeColoradoOrder();
+        $this->payInvoice($order);
+        $order = $this->reloadOrder($order);
+
+        // First memo: the item, without shipping and without the fee. The
+        // collector grants the fee to a memo that returns every item; take it
+        // back off to stand for items refunded without it.
+        $orderItem = current($order->getAllVisibleItems());
+        $itemsMemo = $this->get(CreditmemoFactory::class)->createByOrder($order, [
+            'qtys' => [$orderItem->getId() => 1],
+            'shipping_amount' => 0,
+        ]);
+        $fee = (float) $itemsMemo->getTaxcloudRdfAmount();
+        $baseFee = (float) $itemsMemo->getBaseTaxcloudRdfAmount();
+        $itemsMemo->setTaxcloudRdfAmount(0.0);
+        $itemsMemo->setBaseTaxcloudRdfAmount(0.0);
+        $itemsMemo->setGrandTotal((float) $itemsMemo->getGrandTotal() - $fee);
+        $itemsMemo->setBaseGrandTotal((float) $itemsMemo->getBaseGrandTotal() - $baseFee);
+        $this->get(CreditmemoService::class)->refund($itemsMemo, true);
+
+        $order = $this->reloadOrder($order);
+        $this->soapClient()->resetCalls();
+
+        $feeMemo = $this->get(CreditmemoFactory::class)->createByOrder($order, [
+            'qtys' => array_fill_keys(
+                array_map(static fn ($item) => (int) $item->getId(), $order->getAllItems()),
+                0
+            ),
+            'shipping_amount' => 0,
+        ]);
+        $this->assertSame(
+            0.31,
+            round((float) $feeMemo->getTaxcloudRdfAmount(), 2),
+            'Precondition: the item-less memo after a full item return must credit the fee.'
+        );
+        $this->get(CreditmemoService::class)->refund($feeMemo, true);
+
+        $this->assertSame(1, $this->soapClient()->callCount('Returned'));
+        $args = $this->soapClient()->firstCallArgs('Returned');
+        $cartItems = array_values((array) ($args['cartItems'] ?? []));
+        $this->assertCount(1, $cartItems, 'The trailing memo must return the fee line and nothing else.');
+        $this->assertSame(FeeService::ITEM_ID, $cartItems[0]['ItemID'] ?? null);
+        $this->assertSame(0.31, round((float) $cartItems[0]['Price'], 2));
+        $this->assertEmpty(
+            $args['returnCoDeliveryFeeWhenNoCartItems'] ?? false,
+            'The fee travels as its line, never via the whole-order flag.'
+        );
+    }
+
+    /**
      * A quote to Denver, using the seeded test product and the flatrate
      * method the config maps as motor-vehicle delivery.
      */

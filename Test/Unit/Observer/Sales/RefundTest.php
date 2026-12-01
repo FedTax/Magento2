@@ -44,6 +44,7 @@ class RefundTest extends TestCase
     {
         $order = $this->createMock(\Magento\Sales\Model\Order::class);
         $order->method('getStoreId')->willReturn(self::ORDER_STORE_ID);
+        $order->method('getIncrementId')->willReturn('100000077');
         $order->method('getData')->willReturnCallback(static function ($key) use ($orderData) {
             return $orderData[$key] ?? null;
         });
@@ -170,7 +171,11 @@ class RefundTest extends TestCase
 
         (new Refund($this->buildConfig('1', '0'), $tcapi, $logger))->execute($observer);
 
-        $this->assertStringContainsString('outcome: ' . $outcome . ', rule "Wholesale"', implode("\n", $messages));
+        // Named by the order: the credit memo has no number yet at this point.
+        $this->assertStringContainsString(
+            'Skipping returnOrder for order 100000077 (outcome: ' . $outcome . ', rule "Wholesale")',
+            implode("\n", $messages)
+        );
     }
 
     /**
@@ -257,6 +262,44 @@ class RefundTest extends TestCase
         (new Refund($this->buildConfig('1'), $tcapi, $logger))->execute($this->buildObserver($creditmemo));
 
         $this->assertContains([$level, $message], $logged);
+    }
+
+    /**
+     * A return the gateway skipped (an adjustment-only credit memo) succeeds
+     * without reaching TaxCloud: the outcome line says nothing was reported,
+     * and why, rather than claiming the refund was recorded.
+     */
+    public function testExecuteLogsThatASkippedRefundReportedNothing()
+    {
+        $order = $this->createMock(\Magento\Sales\Model\Order::class);
+        $order->method('getStoreId')->willReturn(self::ORDER_STORE_ID);
+        $order->method('getIncrementId')->willReturn('100000078');
+        $creditmemo = $this->createMock(\Magento\Sales\Model\Order\Creditmemo::class);
+        $creditmemo->method('getOrder')->willReturn($order);
+        $creditmemo->method('getData')->willReturnCallback(static function ($key = '') {
+            return $key === \Taxcloud\Magento2\Model\Gateway\RequestBuilder::RETURN_SKIPPED_KEY
+                ? 'credit memo refunds no items or shipping'
+                : null;
+        });
+
+        $tcapi = $this->createMock(\Taxcloud\Magento2\Model\Api::class);
+        $tcapi->method('returnOrder')->willReturn(true);
+
+        $logged = [];
+        $logger = $this->createMock(\Taxcloud\Magento2\Logger\Logger::class);
+        foreach (['info', 'warning'] as $method) {
+            $logger->method($method)->willReturnCallback(function ($text) use (&$logged, $method) {
+                $logged[] = [$method, $text];
+            });
+        }
+
+        (new Refund($this->buildConfig('1'), $tcapi, $logger))->execute($this->buildObserver($creditmemo));
+
+        $this->assertContains(
+            ['info', 'Refund for order 100000078: nothing to report to TaxCloud (credit memo refunds no items or shipping)'],
+            $logged
+        );
+        $this->assertNotContains(['info', 'Refund for order 100000078 recorded in TaxCloud'], $logged);
     }
 
     public static function refundOutcomes(): array

@@ -8,7 +8,8 @@
             "base_taxcloud_rdf_amount": true,
             "taxcloud_outcome": true,
             "taxcloud_outcome_rule_id": true,
-            "taxcloud_outcome_rule_name": true
+            "taxcloud_outcome_rule_name": true,
+            "taxcloud_tax_destination": true
         }
     },
     "quote_address": {

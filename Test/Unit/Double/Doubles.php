@@ -113,6 +113,16 @@ class QuoteItemDouble extends \Magento\Quote\Model\Quote\Item
     public function setBaseRowTotalInclTax($v = null) { return $this; }
 }
 
+/**
+ * A quote item whose every accessor reads and writes its data, constructor
+ * skipped: for tests that need setters to stick (tax-calculation labels, tax
+ * amounts) without stubbing each method.
+ */
+class QuoteItemDataDouble extends \Magento\Quote\Model\Quote\Item
+{
+    public function __construct() {}
+}
+
 class TotalDouble extends \Magento\Quote\Model\Quote\Address\Total
 {
     public function __construct() {}

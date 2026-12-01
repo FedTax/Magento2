@@ -104,6 +104,18 @@ class MagentoTaxFallbackTest extends TestCase
         $this->assertSame(['product' => [], 'shipping' => 0], $result);
     }
 
+    /**
+     * The collector's line-tax log names Magento's rates as the source.
+     */
+    public function testMarksTheQuoteAsPricedByTheFallback()
+    {
+        $quote = $this->createMock(Quote::class);
+        $quote->expects($this->once())->method('setData')
+            ->with(\Taxcloud\Magento2\Model\LineTax\LookupSource::QUOTE_KEY, 'magento_fallback');
+
+        $this->fallback()->calculate([], $this->shippingAssignmentWithAddress(null), $quote);
+    }
+
     public function testReturnsZeroedResultWhenCalculationThrows()
     {
         $this->customerAddressFactory->method('create')->willReturn($this->createMock(AddressInterface::class));

@@ -1,7 +1,9 @@
 ## Purpose
 
 Defines which address a sale is sourced to — the destination the module sends TaxCloud when it prices a cart and when it files an order — so that a sale is always quoted and filed against one address that actually exists, whatever the cart is made of.
+
 ## Requirements
+
 ### Requirement: A sale is sourced to its delivery address when one is known
 
 The destination reported to TaxCloud for a cart SHALL be the address Magento assigned the cart's items to. A cart containing any shippable line SHALL be sourced to the shipping address, and every line in it SHALL be sourced there — a non-shippable line in such a cart SHALL NOT be split out, given a destination of its own, or reported as a separate sale.
@@ -70,7 +72,7 @@ A usable destination is a United States address with a valid ZIP code, or — on
 
 The address an order's destination is resolved from when it is filed SHALL be the same address the destination was resolved from when its cart was priced. A sale SHALL NOT be quoted against one address and filed against another, because the tax the customer paid would then not match the tax the filed order accounts for.
 
-This is a requirement about which address, not about byte-identical payloads: where address verification is enabled it normalises the copy sent with a lookup (case, ZIP+4) and not the copy sent when the order is filed, and the two SHALL still be understood as the same address.
+Where address verification is enabled it normalises the destination sent with a lookup (case, street, ZIP+4). The order SHALL be filed at that same normalised destination: the one its cart was priced at, stored on the order when it is placed (see the `lookup-capture-agreement` capability). An order without a stored destination SHALL be filed at its own address, verified the same way when verification is enabled.
 
 #### Scenario: Digital-only sale agrees end to end
 - **WHEN** a digital-only cart is priced and the resulting order is captured
@@ -79,6 +81,10 @@ This is a requirement about which address, not about byte-identical payloads: wh
 #### Scenario: Mixed sale agrees end to end
 - **WHEN** a cart holding both shippable and non-shippable lines is priced and the resulting order is captured
 - **THEN** both the lookup and the capture are sourced to the shipping address
+
+#### Scenario: Verified destination agrees end to end
+- **WHEN** a cart is priced with Verify Address on, at a ZIP+4 the customer did not type, and the resulting order is captured on V3
+- **THEN** the capture carries the same verified destination as the lookup
 
 ### Requirement: The log names which address a destination came from
 
@@ -93,4 +99,3 @@ Without this, a digital order correctly sourced to a billing address and a physi
 #### Scenario: An unusable address is visible in the log
 - **WHEN** neither of an order's addresses yields a valid US destination
 - **THEN** the log records that no destination could be resolved, and identifies the order
-

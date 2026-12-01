@@ -32,7 +32,6 @@ use Magento\Framework\Serialize\SerializerInterface;
 use Magento\Framework\DataObject;
 use Taxcloud\Magento2\Model\CartItemResponseHandler;
 use Taxcloud\Magento2\Model\ProductTicService;
-use Taxcloud\Magento2\Model\RefundDistributor;
 use Magento\Tax\Api\TaxCalculationInterface;
 use Magento\Tax\Api\Data\QuoteDetailsInterfaceFactory;
 use Magento\Tax\Api\Data\QuoteDetailsItemInterfaceFactory;
@@ -69,7 +68,6 @@ class VerifyAddressTest extends TestCase
     private $taxClassKeyFactory;
     private $customerAddressFactory;
     private $customerAddressRegionFactory;
-    private $refundDistributor;
     private $mockSoapClient;
     private $mockDataObject;
 
@@ -101,7 +99,6 @@ class VerifyAddressTest extends TestCase
         $this->taxClassKeyFactory           = $this->createMock(TaxClassKeyInterfaceFactory::class);
         $this->customerAddressFactory       = $this->createMock(AddressInterfaceFactory::class);
         $this->customerAddressRegionFactory = $this->createMock(RegionInterfaceFactory::class);
-        $this->refundDistributor            = $this->createMock(RefundDistributor::class);
 
         // Default scopeConfig: API creds present, cache off, address verification on.
         $this->scopeConfig->method('getValue')
@@ -156,7 +153,7 @@ class VerifyAddressTest extends TestCase
         $this->assertSame('2084', $result['Zip4']);
     }
 
-    public function testVerifyAddressReturnsFalseWhenSoapFaultsOnBothAttempts()
+    public function testVerifyAddressReturnsFalseWhenSoapFaults()
     {
         $api = $this->newApi();
 
@@ -250,7 +247,6 @@ class VerifyAddressTest extends TestCase
             'quoteDetailsItemFactory' => $this->quoteDetailsItemFactory,
             'taxClassKeyFactory' => $this->taxClassKeyFactory,
             'customerAddressFactory' => $this->customerAddressFactory,
-            'refundDistributor' => $this->refundDistributor,
         ];
     }
 

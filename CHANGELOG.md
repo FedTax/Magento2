@@ -2,6 +2,88 @@
 
 All notable changes to the TaxCloud Magento 2 extension are documented here.
 
+## 1.6.3
+
+A bugfix release. Run `bin/magento setup:upgrade` after updating, and in production mode `bin/magento setup:di:compile` as well. `setup:upgrade` adds one column to the orders table.
+
+### Fixed
+
+- **A credit memo with only an Adjustment Refund returned tax in TaxCloud that Magento never refunded.**
+  - Magento refunds no tax on an **Adjustment Refund**: it changes only the credit memo's total. A credit memo with no item quantities, no shipping and only an adjustment therefore refunds $0 of tax in Magento.
+  - The extension still spread the adjustment over the order's remaining lines and reported part of each line as returned, so TaxCloud gave back tax the store had kept. Every further adjustment-only credit memo on the same order did it again, and an adjustment as large as what remained on the order was reported as a return of the whole order.
+  - Such a credit memo now sends nothing to TaxCloud, on both V1 SOAP and V3 REST, and the log says `nothing to report to TaxCloud` with the reason instead of `recorded in TaxCloud`.
+  - A credit memo refunding items or shipping as well as an adjustment reports the items and shipping only, as before.
+  - Refunding only the tax is unchanged: a credit memo with no items or shipping whose total equals the order's tax still returns the order and files it again as exempt.
+
+  Returns filed by earlier versions are not corrected by updating.
+
+- **A credit memo refunding only the Colorado Retail Delivery Fee left the fee filed in TaxCloud.** When every item of an order had been refunded without the fee, the fee came back to the customer on a further credit memo with no items, but nothing was reported to TaxCloud for it. That credit memo now reverses the fee line alone, on both APIs.
+
+- **An address TaxCloud could not verify was sent for verification again on every checkout step.**
+  - With **Verify Address** on, the extension asks TaxCloud to standardise the shipping address before each tax lookup. Checkout recalculates totals several times — on each shipping estimate, when a shipping method is picked, and when the order is placed — and each time the address was verified again.
+  - Only successful answers were kept. An address TaxCloud could not verify was sent again every time, on V1 SOAP and V3 REST alike, even when the tax itself came from the cache. A failed call was also retried once, so a TaxCloud outage doubled every attempt.
+  - Merchants saw this as many VerifyAddress errors in the TaxCloud log for one order, and as more address verifications than tax lookups in TaxCloud's usage figures.
+  - Every verification answer is now remembered for the rest of the page load, even with **Cache Lifetime** set to 0 or the TaxCloud cache disabled.
+  - When TaxCloud answers that an address cannot be verified, that answer is also cached for one hour, or for the Cache Lifetime if shorter. A corrected address is verified straight away.
+  - When TaxCloud cannot be reached or rejects the credentials, the address is tried again on the next page load, not on the next checkout step.
+  - Address verification calls are no longer retried. Tax is still calculated with the address as entered, as before.
+  - On V3 REST, cached verifications are now kept per store and per TaxCloud account, as on V1 SOAP.
+
+  Cached address verifications from before this release are not reused: each address is verified once more after updating. No cache needs flushing.
+
+- **TaxCloud could report a different tax for an order than the tax Magento charged.**
+  - On **V1 SOAP**, reporting an order names only its cart, and TaxCloud reports the last calculation it received for that cart. Checkout calculates one cart many times and reuses a cached answer for a repeat, so the last calculation TaxCloud received could be one the order was no longer charged.
+  - In the field this was a cart-page estimate at the five-digit ZIP, sent when the shopper picked a shipping method, after the full address had been calculated at its verified ZIP+4. The order was charged the ZIP+4 tax and TaxCloud reported the ZIP tax: $6.75 charged and $3.58 reported on one order. An address that failed verification could do the same.
+  - A cached answer is now used only while it is the last calculation TaxCloud received for the cart. Otherwise the cart is calculated again, so what TaxCloud reports is what the customer paid. This costs at most one extra calculation, only when a cart goes back to an address it was already calculated for. If that calculation fails, the cached answer is still charged and the log says so.
+  - On **V3 REST**, the order was reported with the address as the customer typed it, while its tax had been calculated for the verified address. A five-digit ZIP that crosses a city or district boundary could be reported somewhere other than where it was taxed.
+  - The order now keeps the address its tax was calculated for, verification included, and is reported with it. This applies to V3 capture and to re-filing an order as exempt after a tax-only refund on both APIs. An order without that record has its address verified when it is reported.
+
+  Orders already reported are not corrected by updating.
+
+- **Two cart lines carrying the same internal label could share one line's tax.**
+  - Magento labels each cart line while pricing it and works out tax per label. A line copied from another keeps the original's label: Magento copies lines when it merges a guest cart into a customer's saved cart, and some extensions do too. A line added part-way through pricing could also be given a label another line already had.
+  - Two lines with one label were priced as one. TaxCloud was asked about only one of them, and the other kept whatever tax it already carried.
+  - Every line now gets a label of its own before it is priced, so each one gets its own tax, on both V1 SOAP and V3 REST. When two lines arrived sharing a label, the log names them.
+
+- **The log line for a credit memo not reported to TaxCloud named no credit memo.** It read "Skipping returnOrder for creditmemo" followed by a blank, because the credit memo has no number yet at that point. It now names the order.
+
+- **On V3 REST, every tax lookup for a Colorado cart carrying the Retail Delivery Fee logged a warning about an unknown line.** TaxCloud returns the fee line in its answer, and nothing was matched to it. No amount was affected. The fee line is now skipped without a warning, as on V1 SOAP.
+
+### Added
+
+- **Line tax checks in the log.** Each time a cart is priced, one line at Basic logging lists every product's price, quantity and tax, the shipping tax, and where the figures came from: a live TaxCloud answer, the cached answer, Magento's fallback rates, or no lookup.
+- **Tax no rate explains is logged as critical.** A line taxed above 16% of its price after discount is logged with its effective rate, the source of the tax and every line of the cart. When an order is placed, an order whose tax is not its lines' tax plus shipping tax is logged too. Both only report: no amount is changed.
+- **A cart line left out of the tax calculation is logged as a warning**, naming the line.
+- **The order diagnostics file shows how the order's tax adds up:** each line's effective rate, lines above 16%, whether the lines and shipping match the order's tax, and any tax rates Magento's own tax rules recorded on the order. The summary flags each of these.
+
+These checks are there to find the cause of orders reported with one or two lines taxed two or three times over. They do not change the tax on orders already placed.
+
+### Changed
+
+- **The adjustment distributor is removed.** `Taxcloud\Magento2\Model\RefundDistributor` is deleted and `Taxcloud\Magento2\Model\Gateway\RequestBuilder`'s constructor no longer takes it. Stores in production mode must run `bin/magento setup:di:compile` after updating; custom code constructing `RequestBuilder` directly needs the argument removed.
+
+- **`ResultCache::getAddress()` and `saveAddress()` are replaced** by `getVerification()`, `saveVerification()` and `saveVerificationFailure()`, and **`CacheKeyBuilder::forAddress()`** by `forVerification()`. Only custom code that calls these methods directly needs updating.
+- **The `taxcloud_verify_address_before` and `taxcloud_rest_verify_address_before` observers no longer affect which cached answer is used.** An answer is remembered under the address as the extension built it, so an observer that changes the request no longer causes every verification to miss the cache.
+- **New `sales_order.taxcloud_tax_destination` column** holding the address an order's tax was calculated for. Added by `bin/magento setup:upgrade`.
+- **`RestRequestBuilder::buildOrderPayload()` takes an optional fifth argument**, the destination to report. Existing callers are unaffected.
+
+### Tests
+
+- Unit tests for credit memos with only an adjustment, with items and an Adjustment Refund or Adjustment Fee, with shipping and an adjustment, with a zero-priced item and an adjustment, and with only the Colorado Retail Delivery Fee, on V1 SOAP and V3 REST, plus the refund log line for a credit memo with nothing to report.
+- Integration tests placing real orders and issuing real credit memos: an adjustment-only credit memo sends nothing and logs `nothing to report to TaxCloud`, and an item refunded next to an adjustment comes back alone at its refunded quantity, on V1 SOAP and on V3 REST; a credit memo refunding only the Colorado Retail Delivery Fee returns the fee line alone.
+- The long-SKU integration test now checks that an adjustment-only credit memo sends nothing on either API.
+
+- Unit tests for the remembered answers: successes, definitive and passing failures, the one-hour cap, Cache Lifetime 0, per-store keys, case and spacing, and the in-memory limit.
+- Unit tests on both V1 SOAP and V3 REST that a failed address is sent once, is not retried, and that each kind of failure is classified correctly.
+- An integration test that prices one cart three times with an address TaxCloud cannot verify, on V1 SOAP and V3 REST, checking one verification call and that every lookup carries the address as entered.
+
+- Unit tests for using a cached answer only while it is the cart's last calculation, keeping the cached answer when the new calculation fails, recording the calculated address on the cart and the order, and reporting an order at that address or its verified address, on V1 SOAP and V3 REST.
+- An integration test that runs the checkout sequence behind the field case on V1 SOAP (full address, cart-page estimate, full address again from the cache, order placed) and checks that the calculation TaxCloud reports is the one charged; and one that places a V3 REST order and checks it is reported at the address its cart was calculated for.
+
+- Unit tests for the label check (a shared label, a missing label, a configurable product's child, labels already unique), the line left without tax, the 16% check (including one-cent rounding on cheap lines and tax on a free line), the per-pricing summary and its source on V1 SOAP, V3 REST and the Magento fallback.
+- Unit tests for the order placement check (lines that add up, a mismatch, TaxCloud off for the order's store, Fixed Product Tax, dynamic bundles counted once) and for the diagnostics file's new order checks and summary.
+- An integration test that copies a priced cart line the way Magento does, keeping its label, and checks that both lines get their own tax, that the lines and shipping add up to the cart's and the order's tax, and that the shared label is logged.
+
 ## 1.6.2
 
 A bugfix release for orders charged tax on shipping but not on their products. Run `bin/magento setup:upgrade` after updating. There is no database change and no cache needs flushing.

@@ -20,7 +20,6 @@ use Psr\Log\NullLogger;
 use Taxcloud\Magento2\Model\Config\TaxcloudConfig;
 use Taxcloud\Magento2\Model\Gateway\RequestBuilder;
 use Taxcloud\Magento2\Model\ProductTicService;
-use Taxcloud\Magento2\Model\RefundDistributor;
 use Taxcloud\Magento2\Test\Unit\Double as Dbl;
 
 /**
@@ -54,7 +53,6 @@ class CartLineShapesTest extends TestCase
             $this->createMock(\Magento\Framework\App\Config\ScopeConfigInterface::class),
             $this->createMock(\Magento\Directory\Model\RegionFactory::class),
             $this->productTicService,
-            $this->createMock(RefundDistributor::class),
             $this->createMock(\Taxcloud\Magento2\Model\RetailDeliveryFee\FeeService::class),
             new NullLogger(),
             new \Taxcloud\Magento2\Model\Address\TaxAddressResolver()

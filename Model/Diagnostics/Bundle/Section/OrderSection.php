@@ -20,8 +20,10 @@ namespace Taxcloud\Magento2\Model\Diagnostics\Bundle\Section;
 use Magento\Sales\Model\Order;
 use Taxcloud\Magento2\Api\Data\OrderRuleInterface;
 use Taxcloud\Magento2\Model\Config\TaxcloudConfig;
+use Taxcloud\Magento2\Model\Diagnostics\Bundle\AppliedTaxReader;
 use Taxcloud\Magento2\Model\Diagnostics\Bundle\BundleArchive;
 use Taxcloud\Magento2\Model\Diagnostics\Bundle\BundleContext;
+use Taxcloud\Magento2\Model\LineTax\LineTaxInspector;
 use Taxcloud\Magento2\Model\ProductTicService;
 
 /**
@@ -31,6 +33,11 @@ use Taxcloud\Magento2\Model\ProductTicService;
  * totals and addresses this records, per line, the TIC together with where it
  * comes from — product attribute, category, or the store default — because TIC
  * resolution is a top source of "wrong tax" and is otherwise invisible.
+ *
+ * It also shows how the order's tax adds up: each line's effective rate, lines
+ * no sales tax rate explains, whether the lines plus shipping match the order's
+ * tax, and Magento's own applied-tax records (which a TaxCloud-priced line
+ * never has).
  *
  * All store-scoped values resolve against the order's store. Runs after the
  * logs section so it can report what the correlated log lines say about where
@@ -51,13 +58,31 @@ class OrderSection implements SectionInterface
     private $config;
 
     /**
+     * @var LineTaxInspector
+     */
+    private $inspector;
+
+    /**
+     * @var AppliedTaxReader
+     */
+    private $appliedTaxReader;
+
+    /**
      * @param ProductTicService $ticService
      * @param TaxcloudConfig    $config
+     * @param LineTaxInspector  $inspector
+     * @param AppliedTaxReader  $appliedTaxReader
      */
-    public function __construct(ProductTicService $ticService, TaxcloudConfig $config)
-    {
+    public function __construct(
+        ProductTicService $ticService,
+        TaxcloudConfig $config,
+        LineTaxInspector $inspector,
+        AppliedTaxReader $appliedTaxReader
+    ) {
         $this->ticService = $ticService;
         $this->config = $config;
+        $this->inspector = $inspector;
+        $this->appliedTaxReader = $appliedTaxReader;
     }
 
     /**
@@ -115,6 +140,8 @@ class OrderSection implements SectionInterface
             ],
             'totals' => $this->totals($order),
             'items' => $this->items($order, $storeId),
+            'line_tax_checks' => $this->lineTaxChecks($order),
+            'magento_applied_taxes' => $this->appliedTaxes($order),
             'billing_address' => $this->address($order->getBillingAddress()),
             'shipping_address' => $this->address($order->getShippingAddress()),
             'shipping_method' => $shippingMethod !== '' ? $shippingMethod : null,
@@ -208,6 +235,10 @@ class OrderSection implements SectionInterface
                 'tax_amount' => (float) $item->getTaxAmount(),
                 'base_tax_amount' => (float) $item->getBaseTaxAmount(),
                 'tax_percent' => (float) $item->getTaxPercent(),
+                'effective_rate_percent' => $this->inspector->effectiveRatePercent(
+                    (float) $item->getTaxAmount(),
+                    (float) $item->getRowTotal() - (float) $item->getDiscountAmount()
+                ),
                 'tic' => $tic['tic'],
                 'tic_source' => $tic['source'],
             ];
@@ -217,6 +248,39 @@ class OrderSection implements SectionInterface
             'note' => 'tic/tic_source are resolved from the catalog as it is now. A TIC changed since the order was '
                 . 'placed will differ from the one sent at checkout; Advanced-mode log payloads show the TIC sent.',
             'lines' => $items,
+        ];
+    }
+
+    /**
+     * Whether the order's line tax is plausible and adds up to its tax.
+     *
+     * @param Order $order
+     * @return array
+     */
+    private function lineTaxChecks(Order $order): array
+    {
+        return [
+            'rate_ceiling_percent' => round(LineTaxInspector::RATE_CEILING * 100, 2),
+            'rate_outliers' => $this->inspector->orderRateOutliers($order),
+            'totals' => $this->inspector->orderTotals($order),
+            'has_fixed_product_tax' => $this->inspector->hasFixedProductTax($order),
+            'note' => 'effective rate = tax / (row total - discount). rate_outliers are lines taxed more than '
+                . (int) round(LineTaxInspector::RATE_CEILING * 100) . '% (plus 0.02), which no sales tax rate '
+                . 'explains. totals compares the lines\' tax plus shipping tax with the order\'s tax; dynamic bundle '
+                . 'parents and configurable children are not counted.',
+        ];
+    }
+
+    /**
+     * @param Order $order
+     * @return array
+     */
+    private function appliedTaxes(Order $order): array
+    {
+        return $this->appliedTaxReader->read($order) + [
+            'note' => 'Rows from sales_order_tax / sales_order_tax_item. Lines priced by TaxCloud (or its Magento '
+                . 'fallback) record none, so rows mean Magento\'s own tax rules taxed part of this order: an order '
+                . 'rule skipping TaxCloud, the TaxCloud collector not running, or Fixed Product Tax.',
         ];
     }
 

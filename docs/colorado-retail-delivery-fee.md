@@ -75,6 +75,11 @@ The fee follows the delivery, not the items:
 - **Partial refund** (the delivery happened, some items come back) — the fee is
   not refunded, matching Colorado's rules. The credit memo simply does not
   include it.
+- **Everything returned over several credit memos** — the fee stays on the
+  order until the last item comes back, and is refunded on that credit memo.
+  If every item has been refunded and the fee has not, a further credit memo
+  with no items refunds it, and only the fee is removed from what TaxCloud
+  remits.
 
 ## Filing
 

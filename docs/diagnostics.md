@@ -68,7 +68,14 @@ anywhere else.
 | Tax calculation check | Whether TaxCloud is the extension actually calculating tax on each store — see [Another extension is calculating tax](extension-conflicts.md) |
 | Connection test results | The outcome of the live test, if you left it on — including the [Canada access check](canadian-tax.md#checking-that-your-account-has-canada) for every store with Canadian tax turned on |
 | The TaxCloud log | Recent entries from the [TaxCloud log](logs.md), plus TaxCloud-related entries from Magento's own error logs |
-| The order | For the order button only: the order's totals, items and the TIC used for each, addresses, invoices, credit memos and shipments, and whether the order is reported to TaxCloud — with the order rule that decided it |
+| The order | For the order button only: the order's totals, items and the TIC used for each, addresses, invoices, credit memos and shipments, and whether the order is reported to TaxCloud — with the order rule that decided it. Also how the order's tax adds up: each line's effective tax rate, any line taxed above 16% of its price, whether the lines' tax plus shipping tax equals the order's tax, and any tax rates Magento's own tax rules recorded on the order |
+
+For an order, the summary flags a line taxed above 16%, an order whose tax is
+not its lines plus shipping, and tax rates recorded by Magento's own tax rules.
+Lines TaxCloud prices record no Magento tax rates, so finding some means part of
+the order's tax came from Magento's rules instead — unless an
+[order processing rule](order-processing-rules.md) skipped TaxCloud for that
+order on purpose.
 
 If part of the information cannot be collected — a database table is missing, a
 log file cannot be read — the file is still created, and the summary says

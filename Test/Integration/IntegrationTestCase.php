@@ -97,6 +97,10 @@ abstract class IntegrationTestCase extends TestCase
         // from an earlier test's mock.
         \Taxcloud\Magento2\Model\Order\CancellationProcessor::class,
         \Taxcloud\Magento2\Plugin\Sales\OrderCancellation::class,
+        // Holds this process's address verification outcomes in memory, which
+        // the TaxCloud cache clean below does not reach: left cached, one
+        // test's verified or failed address would answer the next test's.
+        \Taxcloud\Magento2\Model\Cache\ResultCache::class,
     ];
 
     /** Store view code created by scripts/seed-test-data.php (TaxCloud disabled there). */
@@ -146,6 +150,8 @@ abstract class IntegrationTestCase extends TestCase
         \Taxcloud\Magento2\Model\Certificate\CertificateRepository::class,
         \Taxcloud\Magento2\Model\Certificate\CertificateResolver::class,
         \Taxcloud\Magento2\Model\Certificate\CertificateAttachment::class,
+        // In-memory address verification outcomes; see SOAP_DEPENDENT_TYPES.
+        \Taxcloud\Magento2\Model\Cache\ResultCache::class,
     ];
 
     /**

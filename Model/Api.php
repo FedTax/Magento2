@@ -19,10 +19,13 @@ namespace Taxcloud\Magento2\Model;
 
 use Taxcloud\Magento2\Api\GatewayInterface;
 use Taxcloud\Magento2\Model\Address\EstimateAddress;
+use Taxcloud\Magento2\Model\Address\TaxDestination;
 use Taxcloud\Magento2\Model\Cache\ResultCache;
+use Taxcloud\Magento2\Model\Config\Source\ApiType;
 use Taxcloud\Magento2\Model\Config\TaxcloudConfig;
 use Taxcloud\Magento2\Model\Event\GatewayEventDispatcher;
 use Taxcloud\Magento2\Model\Fallback\MagentoTaxFallback;
+use Taxcloud\Magento2\Model\LineTax\LookupSource;
 use Taxcloud\Magento2\Model\Gateway\RequestBuilder;
 use Taxcloud\Magento2\Model\Gateway\ResponseMapper;
 use Taxcloud\Magento2\Model\Gateway\RetryPolicy;
@@ -317,6 +320,8 @@ class Api implements GatewayInterface
             $this->tclogger->info('No address, returning 0');
             return $result;
         }
+        // Forget the previous pricing's destination until this one is known.
+        TaxDestination::record($quote, null);
         $destinationPostcode = $address->getPostcode();
         $parsedZip = PostalCodeParser::parse($destinationPostcode);
         
@@ -405,17 +410,34 @@ class Api implements GatewayInterface
             'shippingAssignment' => $shippingAssignment,
         ]);
 
+        // The order is filed against the destination this pricing used.
+        TaxDestination::record($quote, $params['destination'] ?? null);
+
         // check cache (use post-observer params so cache key matches what we send to TaxCloud)
         $cacheResult = $this->resultCache->getLookup($params, $indexedItems, $storeId);
+        $staleCacheResult = null;
         if ($cacheResult) {
-            $this->tclogger->info('Using Cache');
-            return $cacheResult;
+            // Capture files the latest Lookup TaxCloud received for this cart,
+            // so a cached answer is only applied while it is that Lookup.
+            if ($this->resultCache->isLatestLookup($params, $storeId)) {
+                $this->tclogger->info('Using Cache');
+                $quote->setData(LookupSource::QUOTE_KEY, LookupSource::CACHE);
+                return $cacheResult;
+            }
+            $this->tclogger->info(
+                'Cached answer is not the latest lookup TaxCloud holds for this cart; '
+                . 'looking up again so the order is filed with the tax it is charged'
+            );
+            $staleCacheResult = $cacheResult;
         }
 
         $client = $this->getClient($storeId);
 
         if (!$client) {
             $this->tclogger->error('Error encountered during lookupTaxes: Cannot get SoapClient');
+            if ($staleCacheResult !== null) {
+                return $this->useStaleCacheResult($staleCacheResult, $quote);
+            }
             return $result;
         }
 
@@ -431,6 +453,10 @@ class Api implements GatewayInterface
         } catch (Throwable $e) {
             $this->tclogger->error('Error encountered during lookupTaxes: ' . $e->getMessage());
             $this->logSoapTrace($client, 'lookupTaxes', $storeId);
+
+            if ($staleCacheResult !== null) {
+                return $this->useStaleCacheResult($staleCacheResult, $quote);
+            }
 
             return $this->lookupFallback(
                 $itemsByType,
@@ -480,6 +506,8 @@ class Api implements GatewayInterface
                 . 's (capped at the store\'s next local midnight)'
             );
             $this->resultCache->saveLookup($params, $result, $indexedItems, $storeId);
+            $this->resultCache->markLatestLookup($params, $storeId);
+            $quote->setData(LookupSource::QUOTE_KEY, LookupSource::LIVE);
 
             return $result;
         } else {
@@ -488,6 +516,10 @@ class Api implements GatewayInterface
                 . ($lookupResult['Messages']['ResponseMessage']['Message'] ?? 'non-OK response')
             );
             $this->tclogger->debug($this->toLogJson($lookupResult));
+
+            if ($staleCacheResult !== null) {
+                return $this->useStaleCacheResult($staleCacheResult, $quote);
+            }
 
             return $this->lookupFallback(
                 $itemsByType,
@@ -499,6 +531,27 @@ class Api implements GatewayInterface
                 'TaxCloud lookup returned error response, falling back to Magento tax rates'
             );
         }
+    }
+
+    /**
+     * A live Lookup sent because the cached answer was not the cart's latest
+     * failed: keep charging the cached TaxCloud answer rather than falling
+     * back to Magento's rates or no tax. TaxCloud may then file a different
+     * Lookup for this cart, which the warning makes visible.
+     *
+     * @param array $cached
+     * @param \Magento\Quote\Model\Quote $quote
+     * @return array
+     */
+    private function useStaleCacheResult(array $cached, $quote)
+    {
+        $quote->setData(LookupSource::QUOTE_KEY, LookupSource::CACHE);
+        $this->tclogger->warning(
+            'TaxCloud lookup failed; using the cached answer for this cart, '
+            . 'which may not be the lookup TaxCloud files at capture'
+        );
+
+        return $cached;
     }
 
     /**
@@ -672,6 +725,7 @@ class Api implements GatewayInterface
 
         $returnCart = $this->requestBuilder->buildReturnCartItems($creditmemo);
         if ($returnCart['skip']) {
+            $creditmemo->setData(RequestBuilder::RETURN_SKIPPED_KEY, $returnCart['skipReason']);
             return true;
         }
         $cartItems = $returnCart['cartItems'];
@@ -679,10 +733,15 @@ class Api implements GatewayInterface
 
         // A memo carrying the CO Retail Delivery Fee (full returns only, per
         // the creditmemo total collector) reverses it as a cart line when
-        // lines are sent, or via the no-cart-items flag when the empty
-        // "return the remainder" form is used.
+        // lines are sent — including the fee-only trailing memo, where the
+        // fee line is the whole return — or via the no-cart-items flag when
+        // the empty "return the remainder" form is used.
         $returnsRdf = (float) $creditmemo->getBaseTaxcloudRdfAmount() > 0;
-        $cartItems = $this->requestBuilder->appendReturnedRdfLine($cartItems, $creditmemo);
+        $cartItems = $this->requestBuilder->appendReturnedRdfLine(
+            $cartItems,
+            $creditmemo,
+            $returnCart['feeOnly']
+        );
 
         $params = $this->requestBuilder->buildReturnParams($order, $cartItems);
         $params['returnCoDeliveryFeeWhenNoCartItems'] = $returnsRdf && $cartItems === [];
@@ -950,6 +1009,9 @@ class Api implements GatewayInterface
             $this->tclogger->warning('returnOrder: no valid shipping address for exempt lookup');
             return false;
         }
+        if (!$this->requestBuilder->hasTaxedDestination($order)) {
+            $destination = $this->verifyOrderDestination($order, $destination);
+        }
         $origin = $this->requestBuilder->buildOrigin($storeId);
         if ($origin === null) {
             return false;
@@ -968,6 +1030,43 @@ class Api implements GatewayInterface
         $result = isset($lookupResponse['LookupResult']) ? $lookupResponse['LookupResult'] : [];
         $responseType = isset($result['ResponseType']) ? $result['ResponseType'] : '';
         return $responseType === 'OK' || $responseType === 'Informational';
+    }
+
+    /**
+     * Verify an order's own address the way its checkout lookup was verified,
+     * for an order that carries no record of the destination it was taxed at
+     * (placed before that was recorded, or priced outside the request that
+     * placed it). Verification answers are cached, so an address verified at
+     * checkout is normally answered without a call. Any failure keeps the
+     * address as entered.
+     *
+     * @param \Magento\Sales\Model\Order $order
+     * @param array $destination v1-shaped destination from the order's address
+     * @return array
+     */
+    private function verifyOrderDestination($order, array $destination)
+    {
+        $storeId = $order->getStoreId();
+        if (!$this->config->isVerifyAddressEnabled($storeId)
+            || EstimateAddress::isEstimate($destination)
+            || ($destination['Country'] ?? RequestBuilder::COUNTRY_US) !== RequestBuilder::COUNTRY_US
+        ) {
+            return $destination;
+        }
+
+        $this->tclogger->info(
+            'Order ' . $order->getIncrementId() . ' has no recorded tax destination; verifying its address'
+        );
+        try {
+            $verified = $this->verifyAddress($destination, $storeId);
+        } catch (Throwable $e) {
+            $this->tclogger->warning('verifyAddress threw exception, using the order address as entered');
+            return $destination;
+        }
+
+        return is_array($verified) && $verified !== []
+            ? TaxDestination::mergeVerified($destination, $verified)
+            : $destination;
     }
 
     /**
@@ -999,7 +1098,14 @@ class Api implements GatewayInterface
     }
 
     /**
-     * Verify address using TaxCloud web services
+     * Verify address using TaxCloud web services.
+     *
+     * Verification is best-effort: on any failure the caller keeps the address
+     * as entered. Every outcome is remembered (see
+     * {@see ResultCache::getVerification()}), so an address TaxCloud cannot
+     * verify is sent once, not on every totals pass, and a failed call is not
+     * retried.
+     *
      * @param array $address
      * @param int|string|\Magento\Store\Api\Data\StoreInterface|null $store Store whose TaxCloud config applies
      * @return bool|array
@@ -1012,19 +1118,29 @@ class Api implements GatewayInterface
 
         $this->tclogger->info('Calling verifyAddress (v1 SOAP)');
 
-        $params = $this->requestBuilder->buildVerifyAddressParams($address, $store);
+        $address = (array) $address;
+        $account = (string) $this->config->getApiId($store);
 
-        // check cache
-        $cacheResult = $this->resultCache->getAddress($params, $store);
-        if ($cacheResult) {
-            $this->tclogger->info('Using Cache');
-            return $cacheResult;
+        // Keyed on the address as entered, before any observer edits the request.
+        $cached = $this->resultCache->getVerification(ApiType::SOAP, $account, $address, $store);
+        if ($cached === false) {
+            $this->tclogger->info(
+                'Using cached verifyAddress failure: this address could not be verified earlier, using it as entered'
+            );
+            return false;
         }
+        if ($cached) {
+            $this->tclogger->info('Using Cache');
+            return $cached;
+        }
+
+        $params = $this->requestBuilder->buildVerifyAddressParams($address, $store);
 
         $client = $this->getClient($store);
 
         if (!$client) {
             $this->tclogger->error('Error encountered during verifyAddress: Cannot get SoapClient');
+            $this->rememberVerifyFailure($account, $address, false, $store);
             return false;
         }
 
@@ -1038,12 +1154,14 @@ class Api implements GatewayInterface
         $this->tclogger->debug('verifyAddress PARAMS: ' . $this->toLogJson($this->redactParamsForLog($params)));
 
         try {
+            // No retry: the lookup goes ahead with the address as entered anyway.
             $verifyResponse = $this->callSoapWithRetry(function () use ($client, $params) {
                 return $client->verifyAddress($params);
-            }, 1, 'verifyAddress');
+            }, 0, 'verifyAddress');
         } catch (Throwable $e) {
             $this->tclogger->error('Error encountered during verifyAddress: ' . $e->getMessage());
             $this->logSoapTrace($client, 'verifyAddress', $store);
+            $this->rememberVerifyFailure($account, $address, false, $store);
             return false;
         }
 
@@ -1054,29 +1172,57 @@ class Api implements GatewayInterface
 
         $this->tclogger->debug('verifyAddress RESPONSE: ' . $this->toLogJson($verifyResponse));
 
-        $verifyResult = $verifyResponse['VerifyAddressResult'];
+        $verifyResult = $verifyResponse['VerifyAddressResult'] ?? null;
 
         // Call after event
         $verifyResult = $this->eventDispatcher->dispatchAfter('taxcloud_verify_address_after', $verifyResult);
+
+        if (!is_array($verifyResult) || !isset($verifyResult['ErrNumber'])) {
+            $this->tclogger->warning('Error encountered during verifyAddress: response carries no result');
+            $this->rememberVerifyFailure($account, $address, false, $store);
+            return false;
+        }
 
         if ($verifyResult['ErrNumber'] == 0) {
             $result = [
                 'Address1' => $verifyResult['Address1'] ?? '',
                 'Address2' => $verifyResult['Address2'] ?? '',
-                'City' => $verifyResult['City'],
-                'State' => $verifyResult['State'],
+                'City' => $verifyResult['City'] ?? '',
+                'State' => $verifyResult['State'] ?? '',
                 'Zip5' => $verifyResult['Zip5'] ?? '',
                 'Zip4' => $verifyResult['Zip4'] ?? '',
             ];
 
             $this->tclogger->info('Caching verifyAddress result for ' . $this->config->getCacheLifetime($store));
-            $this->resultCache->saveAddress($params, $result, $store);
+            $this->resultCache->saveVerification(ApiType::SOAP, $account, $address, $result, $store);
 
             return $result;
-        } else {
-            $this->tclogger->warning('Error encountered during verifyAddress: ' . $verifyResult['ErrDescription']);
-            return false;
         }
+
+        $this->tclogger->warning(
+            'Error encountered during verifyAddress: ' . ($verifyResult['ErrDescription'] ?? '')
+        );
+        $this->rememberVerifyFailure($account, $address, true, $store);
+        return false;
+    }
+
+    /**
+     * Remember a failed verification and log for how long.
+     *
+     * @param string $account
+     * @param array  $address    Address as entered
+     * @param bool   $definitive TaxCloud answered that the address cannot be verified
+     * @param int|string|\Magento\Store\Api\Data\StoreInterface|null $store
+     * @return void
+     */
+    private function rememberVerifyFailure(string $account, array $address, bool $definitive, $store)
+    {
+        $ttl = $this->resultCache->saveVerificationFailure(ApiType::SOAP, $account, $address, $definitive, $store);
+        $this->tclogger->info(
+            $ttl > 0
+                ? 'Caching verifyAddress failure for ' . $ttl . ' s'
+                : 'Remembering verifyAddress failure for the rest of this request'
+        );
     }
 
     /**

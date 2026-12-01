@@ -16,12 +16,14 @@ use Magento\Store\Model\Store;
 use PHPUnit\Framework\Attributes\AllowMockObjectsWithoutExpectations;
 use PHPUnit\Framework\TestCase;
 use Taxcloud\Magento2\Model\Config\TaxcloudConfig;
+use Taxcloud\Magento2\Model\Diagnostics\Bundle\AppliedTaxReader;
 use Taxcloud\Magento2\Model\Diagnostics\Bundle\BundleArchive;
 use Taxcloud\Magento2\Model\Diagnostics\Bundle\BundleContext;
 use Taxcloud\Magento2\Model\Diagnostics\Bundle\BundleRequest;
 use Taxcloud\Magento2\Model\Diagnostics\Bundle\BundleScope;
 use Taxcloud\Magento2\Model\Diagnostics\Bundle\Redaction\PiiRedactor;
 use Taxcloud\Magento2\Model\Diagnostics\Bundle\Section\OrderSection;
+use Taxcloud\Magento2\Model\LineTax\LineTaxInspector;
 use Taxcloud\Magento2\Model\ProductTicService;
 use Taxcloud\Magento2\Test\Unit\Model\Diagnostics\Bundle\DiagnosticsFixture;
 
@@ -72,8 +74,13 @@ class OrderSectionTest extends TestCase
         return $order;
     }
 
-    private function collect(bool $redact, ?array $logs = null, array $orderData = []): array
-    {
+    private function collect(
+        bool $redact,
+        ?array $logs = null,
+        array $orderData = [],
+        ?Order $order = null,
+        ?array $appliedTaxes = null
+    ): array {
         $this->setConfig(
             ['tax/taxcloud_settings/co_rdf_enabled' => '0'],
             [],
@@ -81,15 +88,21 @@ class OrderSectionTest extends TestCase
                 'tax/taxcloud_settings/co_rdf_delivery_methods' => 'flatrate_flatrate,tablerate_bestway']]
         );
         $tics = $this->createMock(ProductTicService::class);
-        $tics->expects($this->once())->method('resolveTic')
+        $resolve = $order === null
+            ? $tics->expects($this->once())->method('resolveTic')
+            : $tics->method('resolveTic');
+        $resolve
             ->with($this->anything(), 'diagnostics', 2)
             ->willReturn(['tic' => '91000', 'source' => ProductTicService::SOURCE_CATEGORY]);
 
-        $section = new OrderSection($tics, new TaxcloudConfig($this->scopeConfig()));
+        $reader = $this->createMock(AppliedTaxReader::class);
+        $reader->method('read')->willReturn($appliedTaxes ?? ['rates' => [], 'items' => []]);
+
+        $section = new OrderSection($tics, new TaxcloudConfig($this->scopeConfig()), new LineTaxInspector(), $reader);
         $context = new BundleContext(
             new BundleRequest(),
             new BundleScope(BundleRequest::SCOPE_STORE, 2, 'us_es', [], []),
-            $this->order($orderData),
+            $order ?? $this->order($orderData),
             sys_get_temp_dir(),
             [],
             $redact ? new PiiRedactor() : null
@@ -151,5 +164,49 @@ class OrderSectionTest extends TestCase
         $this->assertSame('80202', $data['shipping_address']['postcode']);
         $this->assertSame('91000', $data['items']['lines'][0]['tic']);
         $this->assertSame('unknown', $data['taxcloud']['tax_source']['determination']);
+    }
+
+    /**
+     * Order #2000543282's shape: the export shows each line's effective rate,
+     * names the tripled lines, and compares the lines with the order's tax.
+     */
+    public function testShowsHowTheOrdersTaxAddsUp()
+    {
+        $lines = [];
+        foreach ([[1, 'olg001-frntot', 8.03], [2, 'olg001-butsco', 8.03], [3, 'olg001-blkft', 2.68]] as [$id, $sku, $tax]) {
+            $line = new \Taxcloud\Magento2\Test\Unit\Double\OrderItemDouble();
+            $line->setData(['item_id' => $id, 'sku' => $sku, 'row_total' => 27.30, 'tax_amount' => $tax]);
+            $lines[] = $line;
+        }
+        $order = $this->createMock(Order::class);
+        $order->method('getStoreId')->willReturn(2);
+        $order->method('getAllItems')->willReturn($lines);
+        $order->method('getTaxAmount')->willReturn(18.74);
+        $order->method('getShippingTaxAmount')->willReturn(0.0);
+        $order->method('getInvoiceCollection')->willReturn([]);
+        $order->method('getCreditmemosCollection')->willReturn([]);
+        $order->method('getShipmentsCollection')->willReturn([]);
+
+        $data = $this->collect(false, null, [], $order);
+
+        $this->assertSame(29.41, $data['items']['lines'][0]['effective_rate_percent']);
+        $this->assertSame(9.82, $data['items']['lines'][2]['effective_rate_percent']);
+        $checks = $data['line_tax_checks'];
+        $this->assertSame(16.0, $checks['rate_ceiling_percent']);
+        $this->assertSame(['olg001-frntot', 'olg001-butsco'], array_column($checks['rate_outliers'], 'sku'));
+        $this->assertTrue($checks['totals']['matches']);
+        $this->assertSame(18.74, $checks['totals']['lines_tax']);
+        $this->assertFalse($checks['has_fixed_product_tax']);
+    }
+
+    public function testExportsMagentoAppliedTaxRecords()
+    {
+        $rates = [['tax_id' => 4, 'code' => 'US-WA-*-Rate 1', 'title' => 'US-WA-*-Rate 1', 'percent' => 6.5,
+            'amount' => 1.77, 'base_amount' => 1.77, 'priority' => 0, 'process' => 0]];
+
+        $data = $this->collect(false, null, [], null, ['rates' => $rates, 'items' => []]);
+
+        $this->assertSame($rates, $data['magento_applied_taxes']['rates']);
+        $this->assertArrayHasKey('note', $data['magento_applied_taxes']);
     }
 }

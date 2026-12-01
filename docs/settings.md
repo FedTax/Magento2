@@ -159,6 +159,14 @@ checkout.
 Only US addresses are verified. A [Canadian](canadian-tax.md) address is used as
 the customer entered it.
 
+If TaxCloud cannot verify an address, tax is still calculated, using the address
+as the customer entered it. That address is not sent for verification again on
+each checkout step: TaxCloud's answer is remembered for up to an hour (see
+[Cache Lifetime](#cache-lifetime)).
+
+The order keeps the verified address it was taxed at and is reported to
+TaxCloud with it (see [Capture in TaxCloud](capture.md#what-is-recorded)).
+
 ---
 
 ### API Type
@@ -346,8 +354,18 @@ of asking again. This covers tax lookups and address verifications, and keeps
 checkout fast when a shopper reloads the cart or steps back and forth through
 checkout.
 
+An address TaxCloud could not verify is remembered for one hour, or for the
+Cache Lifetime if that is shorter. A corrected address is verified straight
+away.
+
+With **API Type** set to **V1 SOAP (legacy)**, a cached tax answer is used only
+while it is the last calculation TaxCloud received for that cart, because that
+calculation is the one TaxCloud reports for the order. See
+[Caching](checkout.md#caching).
+
 Set it to `0` while testing, so every change you make is reflected immediately.
-Put it back to `86400` before going live.
+Put it back to `86400` before going live. Even at `0`, an address is verified
+only once per page load.
 
 !!! note "This does not control exemption certificates"
     A customer's exemption certificates are cached separately, for one hour,

@@ -33,7 +33,12 @@ class CacheKeyBuilder
     public const PREFIX_RATES = 'taxcloud_rates_';
 
     /**
-     * Prefix for cached VerifyAddress responses.
+     * Prefix for the record of a cart's latest live V1 Lookup.
+     */
+    public const PREFIX_CART_LOOKUP = 'taxcloud_cart_lookup_';
+
+    /**
+     * Prefix for cached address verification outcomes.
      */
     public const PREFIX_ADDRESS = 'taxcloud_address_';
 
@@ -59,14 +64,66 @@ class CacheKeyBuilder
     }
 
     /**
-     * Cache key for a VerifyAddress response, derived from the request payload.
+     * Cache key for the record of which Lookup TaxCloud last received for a
+     * cart.
      *
-     * @param array $params The VerifyAddress request params
+     * A V1 capture names only the cart, and TaxCloud files the latest Lookup
+     * it received for it; this key holds that Lookup's own cache key so a
+     * cached answer can be told apart from the one TaxCloud would file. Per
+     * TaxCloud account, since a cart's Lookups live in the account they were
+     * sent under; hashed so the account identifier never appears in cache
+     * storage keys.
+     *
+     * @param string $account TaxCloud API login ID
+     * @param string $cartId  Cart ID sent with the Lookup
      * @return string
      */
-    public function forAddress(array $params)
+    public function forCartLookup(string $account, string $cartId)
     {
-        return self::PREFIX_ADDRESS . hash('sha256', json_encode($params));
+        return self::PREFIX_CART_LOOKUP . hash('sha256', $account . "\n" . $cartId);
+    }
+
+    /**
+     * Address fields that identify a verification request, in v1 shape.
+     */
+    private const VERIFICATION_FIELDS = [
+        'Address1', 'Address2', 'City', 'State', 'Zip5', 'Zip4', 'Country', 'PostalCode',
+    ];
+
+    /**
+     * Cache key for an address verification outcome.
+     *
+     * Built from the address AS ENTERED (before any observer edits the
+     * request), so a read and the save that follows it always use the same
+     * key. It identifies the store, the transport (V1 SOAP or V3 REST) and the
+     * TaxCloud account the answer came from, and the address normalized for
+     * case and whitespace, so "100 Main St" and "100  MAIN ST " share one
+     * entry. The account identifier is hashed with the rest, so it never
+     * appears in cache storage keys; secret keys are never part of it.
+     *
+     * @param string          $transport `soap` or `rest` (see ApiType)
+     * @param string          $account   TaxCloud API login ID (SOAP) or connection ID (REST)
+     * @param array           $address   v1-shaped address (Address1/Address2/City/State/Zip5/Zip4)
+     * @param int|string|null $storeId   Store the verification runs for
+     * @return string
+     */
+    public function forVerification(string $transport, string $account, array $address, $storeId)
+    {
+        $normalized = [];
+        foreach (self::VERIFICATION_FIELDS as $field) {
+            $raw = trim((string) ($address[$field] ?? ''));
+            // preg_replace() returns null on invalid UTF-8: keep the raw value then.
+            $value = preg_replace('/\s+/u', ' ', $raw) ?? $raw;
+            $normalized[$field] = mb_strtoupper($value, 'UTF-8');
+        }
+
+        return self::PREFIX_ADDRESS . hash('sha256', (string) json_encode([
+            'v' => 2,
+            'store' => (string) $storeId,
+            'transport' => $transport,
+            'account' => $account,
+            'address' => $normalized,
+        ]));
     }
 
     /**

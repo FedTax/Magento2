@@ -34,8 +34,7 @@ use Taxcloud\Magento2\Model\Logging\GatewayLogger;
  * `$leaf` keys: scopeConfig, cacheType, eventManager, soapClientFactory,
  * objectFactory, regionFactory, logger, serializer, cartItemResponseHandler,
  * productTicService, taxCalculationService, quoteDetailsFactory,
- * quoteDetailsItemFactory, taxClassKeyFactory, customerAddressFactory,
- * refundDistributor.
+ * quoteDetailsItemFactory, taxClassKeyFactory, customerAddressFactory.
  */
 trait BuildsGatewayApi
 {
@@ -59,7 +58,6 @@ trait BuildsGatewayApi
             $leaf['scopeConfig'],
             $leaf['regionFactory'],
             $leaf['productTicService'],
-            $leaf['refundDistributor'],
             new \Taxcloud\Magento2\Model\RetailDeliveryFee\FeeService($config, $leaf['regionFactory']),
             new NullLogger(),
             new \Taxcloud\Magento2\Model\Address\TaxAddressResolver()
