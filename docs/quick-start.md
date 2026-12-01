@@ -50,7 +50,7 @@ else, fix it now — the rest of the setup will not work until this passes:
 | What you see | What it means |
 |---|---|
 | TaxCloud rejected the credentials | The values are wrong. Re-copy them from your dashboard. |
-| TaxCloud does not recognise the Connection ID | Right format, wrong connection — check *Integrations → Custom API*. |
+| TaxCloud does not recognise the Connection ID | Right format, wrong connection — check the **API Credentials** tab of your connection under *Integrations*. |
 | Could not reach TaxCloud | Not a credentials problem. Your server cannot get out to TaxCloud; ask your host about outbound HTTPS. |
 
 ## 4. Set your tax codes

@@ -118,7 +118,8 @@ that is worth investigating.
 **Right API type?** V1 credentials in the V3 fields will not work. The fields
 change with **API Type**.
 
-**Right connection?** *Integrations → Custom API* in TaxCloud. A well-formed
+**Right connection?** In TaxCloud, open the connection under *Integrations*
+and compare the Connection ID on its **API Credentials** tab. A well-formed
 Connection ID that TaxCloud does not recognise means the wrong connection.
 
 **Right scope?** Credentials saved at Default Config while you are testing a
