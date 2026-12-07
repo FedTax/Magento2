@@ -50,14 +50,30 @@ class AddressTest extends TestCase
     }
 
     /**
-     * Build the observer argument: a taxcloud_lookup_before event carrying the
-     * params holder and the quote.
+     * A quote address in the given country, as the lookup passes it in the
+     * before-event's `address` context.
      */
-    private function buildObserverArg(?\Magento\Framework\DataObject $obj): \Magento\Framework\Event\Observer
+    private function buildQuoteAddress(string $countryId): \Magento\Quote\Model\Quote\Address
     {
+        $address = $this->createMock(\Magento\Quote\Model\Quote\Address::class);
+        $address->method('getCountryId')->willReturn($countryId);
+        return $address;
+    }
+
+    /**
+     * Build the observer argument: a taxcloud_lookup_before event carrying the
+     * params holder, the quote and, when given, the quote address.
+     */
+    private function buildObserverArg(
+        ?\Magento\Framework\DataObject $obj,
+        ?\Magento\Quote\Model\Quote\Address $address = null
+    ): \Magento\Framework\Event\Observer {
         $data = ['quote' => $this->buildQuote()];
         if ($obj !== null) {
             $data['obj'] = $obj;
+        }
+        if ($address !== null) {
+            $data['address'] = $address;
         }
         $event = new \Magento\Framework\Event($data);
         $observerObj = $this->createMock(\Magento\Framework\Event\Observer::class);
@@ -421,6 +437,9 @@ class AddressTest extends TestCase
             ->willReturn(false);
 
         $logger = $this->createMock(\Taxcloud\Magento2\Logger\Logger::class);
+        $logger->expects($this->once())
+            ->method('debug')
+            ->with('Non-US destination, skipping address verification');
         $params = ['items' => [
             ['cartId' => '77', 'destination' => $canadian, 'lineItems' => []],
             ['cartId' => '78', 'destination' => $us, 'lineItems' => []],
@@ -431,6 +450,142 @@ class AddressTest extends TestCase
         $observer->execute($this->buildObserverArg($obj));
 
         $this->assertSame($canadian, $obj->getParams()['items'][0]['destination']);
+    }
+
+    // ---- V1 payloads for a non-US destination ----
+
+    /**
+     * TaxCloud verifies US addresses only. A V1 destination in the Canadian
+     * shape (Country/PostalCode, as RequestBuilder::buildCanadianDestination()
+     * builds it) is left exactly as built, with no verification call. Only
+     * third-party code can dispatch taxcloud_lookup_before with one: the
+     * extension's own V1 lookup returns before the event for any non-US address.
+     */
+    public function testSoapVerificationSkipsNonUsDestinationCountry()
+    {
+        $tcapi = $this->createMock(\Taxcloud\Magento2\Model\Api::class);
+        $tcapi->expects($this->never())->method('verifyAddress');
+
+        $logger = $this->createMock(\Taxcloud\Magento2\Logger\Logger::class);
+        $logger->expects($this->once())
+            ->method('debug')
+            ->with('Non-US destination, skipping address verification');
+
+        $params = [
+            'destination' => [
+                'Address1' => '100 Queen St W',
+                'Address2' => '',
+                'City' => 'Toronto',
+                'State' => 'ON',
+                'Zip5' => '',
+                'Zip4' => '',
+                'Country' => 'CA',
+                'PostalCode' => 'M5H 2N2',
+            ],
+            'origin' => [],
+        ];
+        $obj = new \Magento\Framework\DataObject(['params' => $params]);
+
+        $observer = new Address($this->buildConfig('1', '1'), $tcapi, $logger);
+        $observer->execute($this->buildObserverArg($obj));
+
+        $this->assertSame($params, $obj->getParams());
+    }
+
+    /**
+     * A US V1 destination carries no Country key, so a non-US address built in
+     * that shape is recognised by the quote address in the event context: no
+     * verification call, params unchanged.
+     */
+    public function testSoapVerificationSkipsWhenEventAddressIsNotUs()
+    {
+        $tcapi = $this->createMock(\Taxcloud\Magento2\Model\Api::class);
+        $tcapi->expects($this->never())->method('verifyAddress');
+
+        $logger = $this->createMock(\Taxcloud\Magento2\Logger\Logger::class);
+
+        $params = [
+            'destination' => [
+                'Address1' => '100 Queen St W',
+                'Address2' => '',
+                'City' => 'Toronto',
+                'State' => 'ON',
+                'Zip5' => '12345',
+                'Zip4' => '',
+            ],
+            'origin' => [],
+        ];
+        $obj = new \Magento\Framework\DataObject(['params' => $params]);
+
+        $observer = new Address($this->buildConfig('1', '1'), $tcapi, $logger);
+        $observer->execute($this->buildObserverArg($obj, $this->buildQuoteAddress('CA')));
+
+        $this->assertSame($params, $obj->getParams());
+    }
+
+    /**
+     * The extension's own V1 lookup: a destination with no Country key and a
+     * US quote address in the event context is still verified, and the
+     * verified address replaces it.
+     */
+    public function testSoapVerificationStillVerifiesUsDestinationWithUsEventAddress()
+    {
+        $destination = [
+            'Address1' => '405 Victorian Ln',
+            'Address2' => '',
+            'City' => 'Duluth',
+            'State' => 'GA',
+            'Zip5' => '30097',
+            'Zip4' => '',
+        ];
+        $verified = ['Zip4' => '1234'] + $destination;
+
+        $tcapi = $this->createMock(\Taxcloud\Magento2\Model\Api::class);
+        $tcapi->expects($this->once())
+            ->method('verifyAddress')
+            ->with($destination, self::QUOTE_STORE_ID)
+            ->willReturn($verified);
+
+        $logger = $this->createMock(\Taxcloud\Magento2\Logger\Logger::class);
+
+        $obj = new \Magento\Framework\DataObject(['params' => ['destination' => $destination]]);
+
+        $observer = new Address($this->buildConfig('1', '1'), $tcapi, $logger);
+        $observer->execute($this->buildObserverArg($obj, $this->buildQuoteAddress('US')));
+
+        $this->assertSame('1234', $obj->getParams()['destination']['Zip4']);
+    }
+
+    /**
+     * With neither a Country key nor a quote address in the event context the
+     * country is unknown: the destination is treated as US and verified, as
+     * before.
+     */
+    public function testSoapVerificationVerifiesDestinationOfUnknownCountry()
+    {
+        $destination = [
+            'Address1' => '405 Victorian Ln',
+            'Address2' => '',
+            'City' => 'Duluth',
+            'State' => 'GA',
+            'Zip5' => '30097',
+            'Zip4' => '',
+        ];
+
+        $tcapi = $this->createMock(\Taxcloud\Magento2\Model\Api::class);
+        $tcapi->expects($this->once())
+            ->method('verifyAddress')
+            ->with($destination, self::QUOTE_STORE_ID)
+            ->willReturn(false);
+
+        $logger = $this->createMock(\Taxcloud\Magento2\Logger\Logger::class);
+
+        $obj = new \Magento\Framework\DataObject(['params' => ['destination' => $destination]]);
+
+        $observer = new Address($this->buildConfig('1', '1'), $tcapi, $logger);
+        $observer->execute($this->buildObserverArg($obj));
+
+        $this->assertSame(['destination' => $destination], $obj->getParams());
     }
 
     /**

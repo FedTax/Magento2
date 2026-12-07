@@ -2,6 +2,16 @@
 
 All notable changes to the TaxCloud Magento 2 extension are documented here.
 
+## Unreleased
+
+### Fixed
+
+- **Address verification could be requested for a non-US address on the V1 SOAP lookup event.**
+  - TaxCloud verifies US addresses only. The V3 REST lookup already skipped any other country, but the V1 SOAP `taxcloud_lookup_before` event sent whatever destination it carried for verification.
+  - The extension's own checkout never reached this with a non-US address. Third-party code dispatching the event could, and each such call was a verification that could never succeed.
+  - A destination is now skipped when its `Country` is not the US, or when the quote address in the event context is outside the US, on both APIs. The log records `Non-US destination, skipping address verification` at debug level.
+  - A destination of unknown country is still verified, as before. Verification of US addresses is unchanged.
+
 ## 1.6.3
 
 A bugfix release. Run `bin/magento setup:upgrade` after updating, and in production mode `bin/magento setup:di:compile` as well. `setup:upgrade` adds one column to the orders table.

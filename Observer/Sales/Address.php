@@ -19,6 +19,7 @@ namespace Taxcloud\Magento2\Observer\Sales;
 
 use \Magento\Framework\Event\ObserverInterface;
 use \Magento\Framework\Event\Observer;
+use Magento\Framework\DataObject;
 use Taxcloud\Magento2\Model\Address\EstimateAddress;
 use Taxcloud\Magento2\Model\Address\TaxDestination;
 use Taxcloud\Magento2\Model\Config\TaxcloudConfig;
@@ -111,6 +112,20 @@ class Address implements ObserverInterface
             return;
         }
 
+        // TaxCloud verifies US addresses only. The extension's own V1 lookup
+        // never gets here with another country (Model/Api.php returns first),
+        // but third-party code can dispatch this event. A US V1 destination
+        // carries no Country key, so the quote address in the event context is
+        // the other place to read the country from.
+        $destinationCountry = is_array($params['destination'] ?? null)
+            ? ($params['destination']['Country'] ?? null)
+            : null;
+        $eventAddress = $observer->getEvent()->getData('address');
+        $addressCountry = $eventAddress instanceof DataObject ? $eventAddress->getCountryId() : null;
+        if ($this->isOutsideUs($destinationCountry) || $this->isOutsideUs($addressCountry)) {
+            return;
+        }
+
         // A placeholder street/city can never verify: don't spend a call on it.
         if (EstimateAddress::isEstimate($params['destination'] ?? [])) {
             $this->tclogger->debug('Estimate destination, skipping address verification');
@@ -152,7 +167,7 @@ class Address implements ObserverInterface
             }
             // TaxCloud verifies US addresses only (a Canadian one is answered
             // "unsupported country code"): leave anything else as entered.
-            if (($destination['countryCode'] ?? 'US') !== 'US') {
+            if ($this->isOutsideUs($destination['countryCode'] ?? null)) {
                 continue;
             }
             // A placeholder street/city can never verify: don't spend a call on it.
@@ -179,6 +194,24 @@ class Address implements ObserverInterface
         }
 
         return $changed ? $params : null;
+    }
+
+    /**
+     * Whether a destination's country is known and is not the US, in which
+     * case it is not sent for verification. An empty or missing country is
+     * unknown and treated as US, so the destination is verified as before.
+     *
+     * @param mixed $country ISO country code, or null when unknown
+     * @return bool
+     */
+    private function isOutsideUs($country): bool
+    {
+        if (!is_string($country) || trim($country) === '' || strtoupper(trim($country)) === 'US') {
+            return false;
+        }
+
+        $this->tclogger->debug('Non-US destination, skipping address verification');
+        return true;
     }
 
     /**
