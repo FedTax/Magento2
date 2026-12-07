@@ -9,7 +9,7 @@
 
 ## 3. Verification
 
-- [ ] 3.1 Re-run the CI workflow (`workflow_dispatch` on `1.6.4`, full matrix) as the end-to-end check; verify the 2.4.7 and 2.4.8 rows get past *Install Magento codebase*.
+- [x] 3.1 Re-run the CI workflow (`workflow_dispatch` on `1.6.4`, full matrix) as the end-to-end check; verify the 2.4.7 and 2.4.8 rows get past *Install Magento codebase*. (Run 47813582096: the 2.4.7 and 2.4.8 unit jobs passed, and all eight 2.4.7/2.4.8 integration and e2e jobs completed their Magento install step.)
 
 ## Workflow follow-up
 
