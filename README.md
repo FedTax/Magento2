@@ -40,9 +40,12 @@ make test-unit MAGENTO_ROOT=/path/to/magento   # explicit install root
 
 In CI, unit tests run on every push/PR against a matrix of Magento
 versions (see `.github/workflows/test.yml`). Test installs of Magento 2.4.7
-ignore one Composer security advisory, `PKSA-w9tt-7782-78jx`, for
-`league/flysystem` 2.x. Without that, 2.4.7 cannot be installed; the comment
-on the unit job's install step explains why and when to remove it.
+and 2.4.8 ignore a few Composer security advisories that cover every release
+of a dependency those lines require: `PKSA-w9tt-7782-78jx` for
+`league/flysystem` 2.x (2.4.7), and `PKSA-nw7t-jkd4-nbqj` and
+`PKSA-v91r-5yvq-6fb3` for `web-token/jwt-framework` 3.x (2.4.7 and 2.4.8).
+Without them, those versions cannot be installed; the comment on the unit
+job's install step explains why and when to remove each.
 
 Integration tests live in their own pipeline — they boot the full Magento
 application against a real database and run via PHPUnit. They are expensive

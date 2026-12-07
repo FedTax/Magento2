@@ -177,22 +177,40 @@ else
             .
     fi
 
-    # Magento 2.4.7 requires league/flysystem ^2.4, and every 2.x release is
-    # covered by PKSA-w9tt-7782-78jx (CVE-2026-102601, low), which Composer 2.9+
-    # blocks by default — so 2.4.7 cannot resolve at all. Ignore that one
-    # advisory, in this throwaway test install only; every other advisory, on
-    # every version, still blocks. Remove once Adobe ships a 2.4.7 patch on
-    # flysystem 3, or when 2.4.7 leaves the matrix. Mirrored in the unit job of
-    # .github/workflows/test.yml.
+    # Composer 2.9+ blocks advisory-affected packages by default, and two
+    # dependencies of older Magento lines have no unaffected release:
+    # - 2.4.7 requires league/flysystem ^2.4, and every 2.x release is covered
+    #   by PKSA-w9tt-7782-78jx (CVE-2026-102601, low).
+    # - 2.4.7 and 2.4.8 require web-token/jwt-framework 3.x (^3.1 / ^3.4), and
+    #   every 3.x release is covered by PKSA-nw7t-jkd4-nbqj and
+    #   PKSA-v91r-5yvq-6fb3 (fixed in 4.x only). With those two ignored, 3.4.13
+    #   resolves, which is clear of every other jwt-framework advisory.
+    # Without these exceptions those versions cannot resolve at all. They apply
+    # in this throwaway test install only; every other advisory, on every
+    # version, still blocks. Remove each once Adobe ships a patch of that
+    # Magento line on flysystem 3 / jwt-framework 4, or when the line leaves
+    # the matrix. Mirrored in the unit job of .github/workflows/test.yml.
     case "$VERSION" in
         2.4.7*)
-            echo "==> Magento 2.4.7: ignoring advisory PKSA-w9tt-7782-78jx (league/flysystem 2.x) for this test install."
-            # audit.ignore is understood by Composer 2.6+ and honored by the
-            # blocking in 2.9 and 2.10 alike; older Composer does not block.
-            docker compose exec -T app composer config audit.ignore --json '["PKSA-w9tt-7782-78jx"]' \
-                || echo "==> This Composer has no audit.ignore setting (and does not block advisories); continuing."
+            ADVISORY_IGNORE='["PKSA-w9tt-7782-78jx","PKSA-nw7t-jkd4-nbqj","PKSA-v91r-5yvq-6fb3"]'
+            ADVISORY_NOTE='league/flysystem 2.x, web-token/jwt-framework 3.x'
+            ;;
+        2.4.8*)
+            ADVISORY_IGNORE='["PKSA-nw7t-jkd4-nbqj","PKSA-v91r-5yvq-6fb3"]'
+            ADVISORY_NOTE='web-token/jwt-framework 3.x'
+            ;;
+        *)
+            ADVISORY_IGNORE=''
+            ADVISORY_NOTE=''
             ;;
     esac
+    if [ -n "$ADVISORY_IGNORE" ]; then
+        echo "==> Magento ${VERSION}: ignoring advisories ${ADVISORY_IGNORE} (${ADVISORY_NOTE}) for this test install."
+        # audit.ignore is understood by Composer 2.6+ and honored by the
+        # blocking in 2.9 and 2.10 alike; older Composer does not block.
+        docker compose exec -T app composer config audit.ignore --json "$ADVISORY_IGNORE" \
+            || echo "==> This Composer has no audit.ignore setting (and does not block advisories); continuing."
+    fi
 
     echo "==> composer update (${PACKAGE}:${VERSION})..."
     docker compose exec -T app composer update --no-interaction
