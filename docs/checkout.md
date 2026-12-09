@@ -66,7 +66,13 @@ For each calculation, the extension sends:
   Guests are reported under the [Guest Customer
   ID](settings.md#guest-customer-id).
 
-TaxCloud returns the tax for each line, and Magento shows the total.
+TaxCloud returns the tax for each line, and Magento shows the total. On V3
+REST TaxCloud also returns each line's rate (state and local rates combined),
+and the order records it as the line's **Tax Percent**: 7.25%, not a figure
+worked out from the rounded tax, such as 7.247%. Anything that reads the
+percentage from your orders, such as an ERP connector, gets TaxCloud's rate. On
+V1 SOAP, which returns no rates, the percentage is worked out from the line's
+tax and its price before discounts.
 
 ### SKUs longer than 50 characters
 

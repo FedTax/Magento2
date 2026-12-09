@@ -219,6 +219,9 @@ class RestRequestBuilder
                     continue;
                 }
                 $discountPerUnit = $qty > 0 ? ((float) $item->getDiscountAmount()) / $qty : 0.0;
+                // tax_percent holds the rate TaxCloud priced the line at
+                // (to four decimals of a percent) when its lookup returned
+                // one, so the filed rate is TaxCloud's own.
                 $lineItems[] = [
                     'index' => $index++,
                     'itemId' => ItemIdResolver::fromSku($item->getSku()),
@@ -236,6 +239,8 @@ class RestRequestBuilder
         $shippingAmount = (float) $order->getShippingAmount();
         if ($shippingAmount > 0) {
             $shippingTax = $exempt ? 0.0 : (float) $order->getShippingTaxAmount();
+            // Magento keeps no tax percent for an order's shipping, so its
+            // rate is worked out from the amount.
             $lineItems[] = [
                 'index' => $index++,
                 'itemId' => 'shipping',

@@ -578,6 +578,56 @@ class RestGatewayTest extends TestCase
         );
     }
 
+    /**
+     * DEV-7579: TaxCloud's per-line rates come back with the amounts, live and
+     * from the cache alike, so a cart priced from the cache records the same
+     * percent as one priced live.
+     */
+    public function testLiveAndCachedLookupsCarryTaxCloudsRates()
+    {
+        $gateway = $this->gateway();
+        $this->requestBuilder->method('buildLookupDestination')->willReturn(self::V1_DESTINATION);
+        $this->requestBuilder->method('buildOrigin')->willReturn(self::V1_ORIGIN);
+        $this->restRequestBuilder->method('buildCartPayload')->willReturn(self::CART_PAYLOAD);
+
+        $codes = ['sequence-2', 'sequence-1'];
+        $call = 0;
+        $this->restRequestBuilder->method('buildCartLineItems')->willReturnCallback(
+            static function () use (&$call, $codes) {
+                return [
+                    'lineItems' => [['index' => 0], ['index' => 1, 'itemId' => 'shipping']],
+                    'indexedItems' => [0 => $codes[$call++]],
+                ];
+            }
+        );
+
+        $realCache = $this->inMemoryResultCache();
+        $this->resultCache->method('getLookup')->willReturnCallback(
+            static function (...$args) use ($realCache) {
+                return $realCache->getLookup(...$args);
+            }
+        );
+        $this->resultCache->method('saveLookup')->willReturnCallback(
+            static function (...$args) use ($realCache) {
+                $realCache->saveLookup(...$args);
+            }
+        );
+
+        $this->restClient->expects($this->once())->method('request')->willReturn($this->cartResponse([
+            ['index' => 0, 'itemId' => 'sku-b', 'tax' => ['amount' => 3.11, 'rate' => 0.0725]],
+            ['index' => 1, 'itemId' => 'shipping', 'tax' => ['amount' => 0.58, 'rate' => 0.0725]],
+        ]));
+
+        [$itemsByType, $assignment, $quote] = $this->lookupInputs();
+        $live = $gateway->lookupTaxes($itemsByType, $assignment, $quote);
+        $cached = $gateway->lookupTaxes($itemsByType, $assignment, $quote);
+
+        $this->assertSame(['sequence-2' => 0.0725], $live[Api::RATE_PRODUCT]);
+        $this->assertSame(0.0725, $live[Api::RATE_SHIPPING]);
+        $this->assertSame(['sequence-1' => 0.0725], $cached[Api::RATE_PRODUCT]);
+        $this->assertSame(0.0725, $cached[Api::RATE_SHIPPING]);
+    }
+
     public function testLookupBeforeEventMutationReachesTheApi()
     {
         $gateway = $this->gateway();

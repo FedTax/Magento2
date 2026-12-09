@@ -25,6 +25,7 @@ use Magento\Store\Model\ScopeInterface;
 use Taxcloud\Magento2\Model\Api;
 use Taxcloud\Magento2\Model\Config\TaxcloudConfig;
 use Taxcloud\Magento2\Model\Gateway\CacheKeyBuilder;
+use Taxcloud\Magento2\Model\LineTax\LineRate;
 
 /**
  * Serialize-and-store cache for TaxCloud response payloads (Lookup rates and
@@ -43,8 +44,9 @@ use Taxcloud\Magento2\Model\Gateway\CacheKeyBuilder;
  * failed verifications are cached for a shorter time, see
  * {@see getVerification()}.
  *
- * Lookup entries hold tax per request line position and are rebuilt under the
- * caller's item codes on read; see {@see getLookup()}.
+ * Lookup entries hold tax, and TaxCloud's rate where it gave one, per request
+ * line position, and are rebuilt under the caller's item codes on read; see
+ * {@see getLookup()}.
  *
  * Callers supply the cache key (see
  * {@see \Taxcloud\Magento2\Model\Gateway\CacheKeyBuilder}) and the tags.
@@ -57,6 +59,13 @@ class ResultCache
      */
     private const LOOKUP_LINES = 'lines';
     private const LOOKUP_SHIPPING = 'shipping';
+
+    /**
+     * Optional keys of a cached Lookup entry: TaxCloud's rate per request line
+     * index, and on shipping. Absent from entries written without rates.
+     */
+    private const LOOKUP_RATES = 'rates';
+    private const LOOKUP_SHIPPING_RATE = 'shipping_rate';
 
     /**
      * Longest time, in seconds, a definitive verification failure is cached.
@@ -146,10 +155,19 @@ class ResultCache
      * positional, or anything unreadable — is a miss: the lookup runs live and
      * its result replaces the entry.
      *
+     * Rates are optional. An entry written without them (V1 SOAP, which has
+     * none, or one written before rates were kept) still serves its amounts,
+     * and the tax collector works each percent out from the amount, as it does
+     * for every V1 lookup. Such an entry expires by the store's next local
+     * midnight at the latest, so treating it as a miss would only buy an
+     * extra lookup per cart for at most a day.
+     *
      * @param array $params Lookup request params (post-observer)
      * @param array $indexedItems Request line index => item code, for this request
      * @param int|string|\Magento\Store\Api\Data\StoreInterface|null $store Store whose cache lifetime applies
-     * @return array|null ['product' => [code => tax], 'shipping' => tax]
+     * @return array|null ['product' => [code => tax], 'shipping' => tax], plus
+     *                    'product_rate' => [code => rate] and 'shipping_rate'
+     *                    for the rates the entry holds
      */
     public function getLookup(array $params, array $indexedItems, $store = null)
     {
@@ -162,24 +180,44 @@ class ResultCache
             return null;
         }
 
+        $storedRates = isset($entry[self::LOOKUP_RATES]) && is_array($entry[self::LOOKUP_RATES])
+            ? $entry[self::LOOKUP_RATES]
+            : [];
+
         $product = [];
+        $rates = [];
         foreach ($indexedItems as $index => $code) {
             if (array_key_exists($index, $entry[self::LOOKUP_LINES])) {
                 $product[$code] = $entry[self::LOOKUP_LINES][$index];
+                $rate = LineRate::read($storedRates[$index] ?? null);
+                if ($rate !== null) {
+                    $rates[$code] = $rate;
+                }
             }
         }
 
-        return [
+        $result = [
             Api::ITEM_TYPE_PRODUCT => $product,
             Api::ITEM_TYPE_SHIPPING => $entry[self::LOOKUP_SHIPPING],
         ];
+        if ($rates !== []) {
+            $result[Api::RATE_PRODUCT] = $rates;
+        }
+        $shippingRate = LineRate::read($entry[self::LOOKUP_SHIPPING_RATE] ?? null);
+        if ($shippingRate !== null) {
+            $result[Api::RATE_SHIPPING] = $shippingRate;
+        }
+
+        return $result;
     }
 
     /**
-     * Persist a Lookup result keyed on its request payload, by line position.
+     * Persist a Lookup result keyed on its request payload, by line position,
+     * with any rates it carries.
      *
      * @param array $params
-     * @param array $result ['product' => [code => tax], 'shipping' => tax]
+     * @param array $result ['product' => [code => tax], 'shipping' => tax], and
+     *                      optionally 'product_rate' and 'shipping_rate'
      * @param array $indexedItems Request line index => item code, as the result was built
      * @param int|string|\Magento\Store\Api\Data\StoreInterface|null $store
      * @return void
@@ -187,10 +225,16 @@ class ResultCache
     public function saveLookup(array $params, array $result, array $indexedItems, $store = null)
     {
         $productTax = $result[Api::ITEM_TYPE_PRODUCT] ?? [];
+        $productRates = $result[Api::RATE_PRODUCT] ?? [];
         $lines = [];
+        $rates = [];
         foreach ($indexedItems as $index => $code) {
             if (array_key_exists($code, $productTax)) {
                 $lines[$index] = $productTax[$code];
+                $rate = LineRate::read($productRates[$code] ?? null);
+                if ($rate !== null) {
+                    $rates[$index] = $rate;
+                }
             }
         }
 
@@ -199,6 +243,8 @@ class ResultCache
             [
                 self::LOOKUP_LINES => $lines,
                 self::LOOKUP_SHIPPING => $result[Api::ITEM_TYPE_SHIPPING] ?? 0,
+                self::LOOKUP_RATES => $rates,
+                self::LOOKUP_SHIPPING_RATE => LineRate::read($result[Api::RATE_SHIPPING] ?? null),
             ],
             ['taxcloud_rates'],
             $store,

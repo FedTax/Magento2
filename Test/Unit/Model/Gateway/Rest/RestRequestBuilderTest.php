@@ -394,6 +394,26 @@ class RestRequestBuilderTest extends TestCase
     }
 
     /**
+     * DEV-7579: the order item's tax_percent holds TaxCloud's rate to four
+     * decimals of a percent, so the filed line carries TaxCloud's own rate:
+     * 8.875% files as 0.08875, not a figure divided back out of the amount.
+     */
+    public function testOrderPayloadFilesTheRateStoredOnTheOrderItem()
+    {
+        $builder = $this->builder();
+        $this->requestBuilder->method('buildOrigin')->willReturn(self::V1_ORIGIN);
+        $this->requestBuilder->method('buildDestinationFromOrder')->willReturn(self::V1_DESTINATION);
+        $this->ticService->method('getProductTic')->willReturn('20010');
+
+        // $42.87 taxed $3.80 at 8.875%; 3.80 / 42.87 would file 0.08864.
+        $item = $this->orderItem('sku-1', 1.0, 42.87, 0.0, 3.80, 8.875);
+        $payload = $builder->buildOrderPayload($this->order([$item]));
+
+        $this->assertSame(['amount' => 3.8, 'rate' => 0.08875], $payload['lineItems'][0]['tax']);
+        $this->assertStringContainsString('"rate":0.08875', (string) json_encode($payload));
+    }
+
+    /**
      * Capture fires before the order is saved: composite children have no
      * parent_item_id yet, so getAllVisibleItems() lets them through — the
      * builder must drop them on the in-memory parent_item object (observed

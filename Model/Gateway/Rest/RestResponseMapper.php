@@ -20,6 +20,7 @@ namespace Taxcloud\Magento2\Model\Gateway\Rest;
 use Psr\Log\LoggerInterface;
 use Psr\Log\NullLogger;
 use Taxcloud\Magento2\Model\Api;
+use Taxcloud\Magento2\Model\LineTax\LineRate;
 use Taxcloud\Magento2\Model\RetailDeliveryFee\FeeService;
 
 /**
@@ -28,7 +29,8 @@ use Taxcloud\Magento2\Model\RetailDeliveryFee\FeeService;
  *
  * The output contracts are the transport-unaware ones the SOAP path
  * established: the lookup result array (product tax keyed by item code,
- * shipping tax accumulated), the verified-address array
+ * shipping tax accumulated, plus TaxCloud's per-line rates, which SOAP has no
+ * equivalent of), the verified-address array
  * (Address1/…/Zip5/Zip4), and the OrderDetailsResult-keyed array
  * {@see \Taxcloud\Magento2\Model\Order\CancellationProcessor} reads — so no
  * caller changes when a store switches transport.
@@ -57,13 +59,21 @@ class RestResponseMapper
      * Other lines with an unknown index are skipped and logged — silently
      * dropping one would zero a product's tax.
      *
+     * Each line's rate (`tax.rate`) is kept next to its amount, under
+     * Api::RATE_PRODUCT by item code; shipping's under Api::RATE_SHIPPING,
+     * null when several shipping lines disagree or one has no rate. A line
+     * without a numeric rate simply has no entry.
+     *
      * @param array $responseLineItems v3 CartResponse lineItems
      * @param array $indexedItems index => quote item code map from the request builder
-     * @param array $result Mutated in place (Api::ITEM_TYPE_* buckets)
+     * @param array $result Mutated in place (Api::ITEM_TYPE_* buckets and Api::RATE_* keys)
      * @return void
      */
     public function applyCartTax(array $responseLineItems, array $indexedItems, array &$result)
     {
+        $result[Api::RATE_PRODUCT] = $result[Api::RATE_PRODUCT] ?? [];
+        $shippingRates = [];
+
         foreach ($responseLineItems as $line) {
             if (!is_array($line) || !isset($line['index']) || !isset($line['tax']['amount'])) {
                 $this->logger->warning('v3 cart response line without index/tax skipped');
@@ -71,6 +81,7 @@ class RestResponseMapper
             }
             $index = (int) $line['index'];
             $taxAmount = (float) $line['tax']['amount'];
+            $rate = LineRate::read($line['tax']['rate'] ?? null);
             $itemId = (string) ($line['itemId'] ?? '');
 
             // The Colorado Retail Delivery Fee line is expected and routes
@@ -82,11 +93,22 @@ class RestResponseMapper
 
             if ($itemId === 'shipping') {
                 $result[Api::ITEM_TYPE_SHIPPING] += $taxAmount;
+                $shippingRates[] = $rate;
             } elseif (array_key_exists($index, $indexedItems)) {
-                $result[Api::ITEM_TYPE_PRODUCT][$indexedItems[$index]] = $taxAmount;
+                $code = $indexedItems[$index];
+                $result[Api::ITEM_TYPE_PRODUCT][$code] = $taxAmount;
+                if ($rate !== null) {
+                    $result[Api::RATE_PRODUCT][$code] = $rate;
+                } else {
+                    unset($result[Api::RATE_PRODUCT][$code]);
+                }
             } else {
                 $this->logger->warning('v3 cart response line with unknown index ' . $index . ' skipped');
             }
+        }
+
+        if ($shippingRates !== []) {
+            $result[Api::RATE_SHIPPING] = LineRate::common($shippingRates);
         }
     }
 

@@ -17,6 +17,8 @@
 
 namespace Taxcloud\Magento2\Model;
 
+use Taxcloud\Magento2\Api\LookupGatewayInterface;
+use Taxcloud\Magento2\Model\LineTax\LineRate;
 use Taxcloud\Magento2\Model\LineTax\LineTaxInspector;
 use Taxcloud\Magento2\Model\LineTax\LookupSource;
 
@@ -227,6 +229,9 @@ class Tax extends \Magento\Tax\Model\Sales\Total\Quote\Tax
                 $effectiveQty = CompositeItemResolver::quoteQty($quoteItem);
                 $isPricedByChildren = CompositeItemResolver::isQuoteParentPricedByChildren($quoteItem);
 
+                // TaxCloud's rate for the line, when the lookup returned one;
+                // null makes the percent fall back to tax over row total.
+                $rate = null;
                 if ($quoteItem->getProduct()->getTaxClassId() === '0' || $effectiveQty <= 0) {
                     $taxAmount = 0;
                     $taxAmountPer = 0;
@@ -235,9 +240,11 @@ class Tax extends \Magento\Tax\Model\Sales\Total\Quote\Tax
                     // the sum of its children, which is the tax this line bears.
                     $taxAmount = $this->sumChildTaxAmounts($quoteItem, $taxAmounts);
                     $taxAmountPer = $taxAmount / $effectiveQty;
+                    $rate = $this->commonChildRate($quoteItem, $taxAmounts);
                 } else {
                     $taxAmount = $taxAmounts[self::ITEM_TYPE_PRODUCT][$code] ?? 0;
                     $taxAmountPer = $taxAmount / $effectiveQty;
+                    $rate = LineRate::read($taxAmounts[LookupGatewayInterface::RATE_PRODUCT][$code] ?? null);
                 }
 
                 if (!$isPricedByChildren) {
@@ -284,10 +291,13 @@ class Tax extends \Magento\Tax\Model\Sales\Total\Quote\Tax
 
                 // Persist tax onto quote item so tax does not get lost downstream
                 // This ensures tax is available when quote is converted to order
+                // tax_percent is what Magento copies to the order item: TaxCloud's
+                // rate when there is one, otherwise worked out from the amount.
                 $quoteItem->setTaxAmount($taxAmount);
                 $quoteItem->setBaseTaxAmount($taxAmount);
-                $detailRowTotal = $taxDetail->getRowTotal();
-                $quoteItem->setTaxPercent($detailRowTotal > 0 ? round(100 * $taxAmount / $detailRowTotal, 3) : 0);
+                $quoteItem->setTaxPercent(
+                    LineRate::percent((float) $taxAmount, (float) $taxDetail->getRowTotal(), $rate)
+                );
                 $quoteItem->setPriceInclTax($snapPrice + $taxAmountPer);
                 $quoteItem->setBasePriceInclTax($snapBasePrice + $taxAmountPer);
                 $quoteItem->setRowTotalInclTax($snapRowTotal + $taxAmount);
@@ -297,23 +307,18 @@ class Tax extends \Magento\Tax\Model\Sales\Total\Quote\Tax
                 $taxDetail->setPriceInclTax($taxDetail->getPrice() + $taxAmountPer);
                 $taxDetail->setRowTotalInclTax($taxDetail->getRowTotal() + $taxAmount);
                 $taxDetail->setAppliedTaxes([]);
-                if ($taxDetail->getRowTotal() > 0) {
-                    $taxDetail->setTaxPercent(round(100 * $taxDetail->getRowTax() / $taxDetail->getRowTotal(), 3));
-                } else {
-                    $taxDetail->setTaxPercent(0);
-                }
+                // Core's updateItemTaxInfo() copies this onto the quote item.
+                $taxDetail->setTaxPercent(
+                    LineRate::percent((float) $taxAmount, (float) $taxDetail->getRowTotal(), $rate)
+                );
 
                 $baseTaxDetail->setRowTax($taxAmount);
                 $baseTaxDetail->setPriceInclTax($baseTaxDetail->getPrice() + $taxAmountPer);
                 $baseTaxDetail->setRowTotalInclTax($baseTaxDetail->getRowTotal() + $taxAmount);
                 $baseTaxDetail->setAppliedTaxes([]);
-                if ($baseTaxDetail->getRowTotal() > 0) {
-                    $baseTaxDetail->setTaxPercent(
-                        round(100 * $baseTaxDetail->getRowTax() / $baseTaxDetail->getRowTotal(), 3)
-                    );
-                } else {
-                    $baseTaxDetail->setTaxPercent(0);
-                }
+                $baseTaxDetail->setTaxPercent(
+                    LineRate::percent((float) $taxAmount, (float) $baseTaxDetail->getRowTotal(), $rate)
+                );
             }
 
             $this->processProductItems($shippingAssignment, $itemsByType[self::ITEM_TYPE_PRODUCT], $total);
@@ -329,30 +334,23 @@ class Tax extends \Magento\Tax\Model\Sales\Total\Quote\Tax
 
             $taxAmount = $taxAmounts[self::ITEM_TYPE_SHIPPING];
             $taxAmountPer = $taxAmount / 1;
+            $shippingRate = LineRate::read($taxAmounts[LookupGatewayInterface::RATE_SHIPPING] ?? null);
 
             $shippingTaxDetails->setRowTax($taxAmount);
             $shippingTaxDetails->setPriceInclTax($shippingTaxDetails->getPrice() + $taxAmountPer);
             $shippingTaxDetails->setRowTotalInclTax($shippingTaxDetails->getRowTotal() + $taxAmount);
             $shippingTaxDetails->setAppliedTaxes([]);
-            if ($shippingTaxDetails->getRowTotal() > 0) {
-                $shippingTaxDetails->setTaxPercent(
-                    round(100 * $shippingTaxDetails->getRowTax() / $shippingTaxDetails->getRowTotal(), 3)
-                );
-            } else {
-                $shippingTaxDetails->setTaxPercent(0);
-            }
+            $shippingTaxDetails->setTaxPercent(
+                LineRate::percent((float) $taxAmount, (float) $shippingTaxDetails->getRowTotal(), $shippingRate)
+            );
 
             $baseShippingTaxDetails->setRowTax($taxAmount);
             $baseShippingTaxDetails->setPriceInclTax($baseShippingTaxDetails->getPrice() + $taxAmountPer);
             $baseShippingTaxDetails->setRowTotalInclTax($baseShippingTaxDetails->getRowTotal() + $taxAmount);
             $baseShippingTaxDetails->setAppliedTaxes([]);
-            if ($baseShippingTaxDetails->getRowTotal() > 0) {
-                $baseShippingTaxDetails->setTaxPercent(
-                    round(100 * $baseShippingTaxDetails->getRowTax() / $baseShippingTaxDetails->getRowTotal(), 3)
-                );
-            } else {
-                $baseShippingTaxDetails->setTaxPercent(0);
-            }
+            $baseShippingTaxDetails->setTaxPercent(
+                LineRate::percent((float) $taxAmount, (float) $baseShippingTaxDetails->getRowTotal(), $shippingRate)
+            );
 
             $this->processShippingTaxInfo($shippingAssignment, $total, $shippingTaxDetails, $baseShippingTaxDetails);
         }
@@ -604,5 +602,33 @@ class Tax extends \Magento\Tax\Model\Sales\Total\Quote\Tax
         }
 
         return $sum;
+    }
+
+    /**
+     * The rate a quote item's children share, from the lookup.
+     *
+     * The rate a dynamic-price bundle's parent line records: its tax is the
+     * sum of its children's, so one rate describes it only when every child
+     * was taxed at that rate. Null when the children's rates differ or any
+     * child has none, which leaves the percent to be worked out from the
+     * amount.
+     *
+     * @param \Magento\Quote\Model\Quote\Item\AbstractItem $quoteItem
+     * @param array $taxAmounts Lookup result, rates under LookupGatewayInterface::RATE_PRODUCT
+     * @return float|null
+     */
+    private function commonChildRate($quoteItem, array $taxAmounts): ?float
+    {
+        $rates = [];
+
+        foreach ($quoteItem->getChildren() as $child) {
+            $childCode = $child->getTaxCalculationItemId();
+            if ($childCode === null) {
+                continue;
+            }
+            $rates[] = LineRate::read($taxAmounts[LookupGatewayInterface::RATE_PRODUCT][$childCode] ?? null);
+        }
+
+        return LineRate::common($rates);
     }
 }

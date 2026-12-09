@@ -42,6 +42,13 @@ quantities and TaxCloud derives the amounts from the order it already holds. On
 V1 SOAP the extension sends the amounts. The result should match; the mechanism
 differs.
 
+**Line tax percentages differ.** On V3 REST each order line records the rate
+TaxCloud returned for it, such as 7.25%. V1 SOAP returns no rates, so each
+line's percentage is worked out from its tax and its price before discounts. It
+can be off by a rounding fraction (7.247%), or by more on a discounted line.
+The tax amounts are the same either way. See
+[At checkout](checkout.md#what-is-sent-to-taxcloud).
+
 **Credentials differ.** Each API type has its own fields, and the ones you are
 not using are hidden. Your V1 API ID and API Key keep working on V3 REST — the
 extension exchanges them automatically — so you do not have to generate anything

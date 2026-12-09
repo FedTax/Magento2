@@ -202,6 +202,99 @@ class ResultCacheTest extends TestCase
         );
     }
 
+    /**
+     * DEV-7579: a cached answer must give the collector the same rates the
+     * live one did, each under the reader's code for its line position.
+     */
+    public function testLookupRatesRoundTripByLinePosition()
+    {
+        $this->useInMemoryBackend();
+        $params = ['items' => [['lineItems' => [['itemId' => 'a'], ['itemId' => 'b']]]]];
+
+        $cache = $this->cache();
+        $cache->saveLookup(
+            $params,
+            [
+                'product' => ['sequence-2' => 3.11, 'sequence-3' => 0.36],
+                'shipping' => 0.58,
+                'product_rate' => ['sequence-2' => 0.0725, 'sequence-3' => 0.06],
+                'shipping_rate' => 0.0725,
+            ],
+            [0 => 'sequence-2', 1 => 'sequence-3']
+        );
+
+        $this->assertSame(
+            [
+                'product' => ['sequence-1' => 3.11, 'sequence-2' => 0.36],
+                'shipping' => 0.58,
+                'product_rate' => ['sequence-1' => 0.0725, 'sequence-2' => 0.06],
+                'shipping_rate' => 0.0725,
+            ],
+            $cache->getLookup($params, [0 => 'sequence-1', 1 => 'sequence-2'])
+        );
+    }
+
+    public function testLookupKeepsTheRatesItHasAndLeavesOutTheRest()
+    {
+        $this->useInMemoryBackend();
+        $params = ['items' => [['lineItems' => [['itemId' => 'a'], ['itemId' => 'b']]]]];
+
+        $cache = $this->cache();
+        // Second line came back without a rate; shipping lines disagreed.
+        $cache->saveLookup(
+            $params,
+            [
+                'product' => ['x' => 3.11, 'y' => 1.25],
+                'shipping' => 0.88,
+                'product_rate' => ['x' => 0.0725],
+                'shipping_rate' => null,
+            ],
+            [0 => 'x', 1 => 'y']
+        );
+
+        $this->assertSame(
+            ['product' => ['p' => 3.11, 'q' => 1.25], 'shipping' => 0.88, 'product_rate' => ['p' => 0.0725]],
+            $cache->getLookup($params, [0 => 'p', 1 => 'q'])
+        );
+    }
+
+    /**
+     * An entry with no rates (V1 SOAP, or written before rates were kept)
+     * still serves its amounts; the collector works the percent out from them.
+     */
+    public function testLookupEntryWithoutRatesStillServesItsAmounts()
+    {
+        $this->config->method('getCacheLifetime')->willReturn(3600);
+        $this->cacheType->method('load')->willReturn('serialized');
+        $this->serializer->method('unserialize')->willReturn(['lines' => [0 => 1.5], 'shipping' => 0.25]);
+
+        $this->assertSame(
+            ['product' => ['sequence-1' => 1.5], 'shipping' => 0.25],
+            $this->cache()->getLookup(['cartItems' => []], [0 => 'sequence-1'])
+        );
+    }
+
+    /**
+     * Unreadable rates are dropped one by one, never turning the entry into a
+     * miss or a rate of zero.
+     */
+    public function testLookupIgnoresUnreadableRates()
+    {
+        $this->config->method('getCacheLifetime')->willReturn(3600);
+        $this->cacheType->method('load')->willReturn('serialized');
+        $this->serializer->method('unserialize')->willReturn([
+            'lines' => [0 => 1.5, 1 => 0.7],
+            'shipping' => 0.25,
+            'rates' => [0 => 'x', 1 => 0.07],
+            'shipping_rate' => 'x',
+        ]);
+
+        $this->assertSame(
+            ['product' => ['a' => 1.5, 'b' => 0.7], 'shipping' => 0.25, 'product_rate' => ['b' => 0.07]],
+            $this->cache()->getLookup(['cartItems' => []], [0 => 'a', 1 => 'b'])
+        );
+    }
+
     public function testLookupLineWithoutACachedAmountStaysAbsent()
     {
         $this->useInMemoryBackend();

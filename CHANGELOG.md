@@ -6,6 +6,13 @@ All notable changes to the TaxCloud Magento 2 extension are documented here.
 
 ### Fixed
 
+- **Order lines recorded a tax percent worked out from the rounded tax instead of TaxCloud's rate (V3 REST).**
+  - TaxCloud answers each line with its tax and its combined rate. The extension kept only the tax and recorded the line's **Tax Percent** as tax ÷ row total, so a 7% line could show 6.998% and a 7.25% line 7.247%. A discounted line showed less still, 6.3% for a 7% line with 10% off, because the row total is the price before the discount. Merchants syncing orders into an ERP got many near-duplicate rates.
+  - On V3 REST, quote and order items now record TaxCloud's rate, to four decimals of a percent, and shipping's tax details record TaxCloud's shipping rate. The order filed with TaxCloud carries the same rate on each item line.
+  - The percent is still worked out from the amount when there is no TaxCloud rate: on V1 SOAP, when Magento's fallback rates priced the cart, for a cached answer saved by an earlier version, and for a dynamic bundle whose items are taxed at different rates. A bundle whose items share one rate records it.
+  - The shipping line of the order filed with TaxCloud still carries a rate worked out from the amount: Magento keeps no tax percent for an order's shipping.
+  - Tax amounts are unchanged. Orders already placed keep the percent they were recorded with.
+
 - **Address verification could be requested for a non-US address on the V1 SOAP lookup event.**
   - TaxCloud verifies US addresses only. The V3 REST lookup already skipped any other country, but the V1 SOAP `taxcloud_lookup_before` event sent whatever destination it carried for verification.
   - The extension's own checkout never reached this with a non-US address. Third-party code dispatching the event could, and each such call was a verification that could never succeed.

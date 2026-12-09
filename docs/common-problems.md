@@ -132,7 +132,20 @@ Orders already placed keep the tax they were charged.
 
 ## Percentages differ slightly from TaxCloud's dashboard
 
-Normal — rounding. The **amounts** should match exactly. If the amounts differ,
+On **V3 REST**, each order line's **Tax Percent** is the rate TaxCloud returned
+for it, such as 7.25%, and should match TaxCloud.
+
+A line's percentage is instead worked out from its tax and its price before
+discounts. It can be off by a rounding fraction (6.998% for a 7% rate), and on
+a discounted line by more (6.3% for a 7% rate with 10% off), when:
+
+- the store is on **V1 SOAP**, which returns no rates;
+- [fallback](settings.md#fallback-to-magento-tax-rates) priced the cart with
+  Magento's own rates because TaxCloud could not be reached;
+- the line is a bundle whose items are taxed at different rates. Each item in
+  the bundle shows its own rate, and the bundle line the overall percentage.
+
+The **amounts** should match exactly. If the amounts differ,
 that is worth investigating: create a [diagnostics file](diagnostics.md) from the
 order and send it to support. In the log, a warning that a cached answer was used
 because a lookup failed means TaxCloud may have reported an earlier calculation

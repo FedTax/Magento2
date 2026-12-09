@@ -48,6 +48,81 @@ class RestResponseMapperTest extends TestCase
         $this->assertSame(0.51, $result[Api::ITEM_TYPE_SHIPPING]);
     }
 
+    /**
+     * DEV-7579: TaxCloud's rate travels next to each amount, so the collector
+     * records 7.25% rather than whatever the rounded amount divides out to.
+     */
+    public function testApplyCartTaxKeepsEachLinesRateNextToItsAmount()
+    {
+        $result = $this->emptyResult();
+        $this->mapper()->applyCartTax(
+            [
+                ['index' => 0, 'itemId' => 'sku-1', 'tax' => ['amount' => 3.11, 'rate' => 0.0725]],
+                ['index' => 1, 'itemId' => 'sku-2', 'tax' => ['amount' => 0.0, 'rate' => 0.0]],
+                ['index' => 2, 'itemId' => 'shipping', 'tax' => ['amount' => 0.58, 'rate' => 0.0725]],
+            ],
+            [0 => 'code-a', 1 => 'code-b'],
+            $result
+        );
+
+        $this->assertSame(['code-a' => 0.0725, 'code-b' => 0.0], $result[Api::RATE_PRODUCT]);
+        $this->assertSame(0.0725, $result[Api::RATE_SHIPPING]);
+    }
+
+    public function testApplyCartTaxLeavesALineWithoutARateOutOfTheRates()
+    {
+        $result = $this->emptyResult();
+        $this->mapper()->applyCartTax(
+            [
+                ['index' => 0, 'itemId' => 'sku-1', 'tax' => ['amount' => 3.11]],
+                ['index' => 1, 'itemId' => 'sku-2', 'tax' => ['amount' => 1.00, 'rate' => 'n/a']],
+                ['index' => 2, 'itemId' => 'sku-3', 'tax' => ['amount' => 0.70, 'rate' => 0.07]],
+            ],
+            [0 => 'code-a', 1 => 'code-b', 2 => 'code-c'],
+            $result
+        );
+
+        $this->assertSame(['code-c' => 0.07], $result[Api::RATE_PRODUCT]);
+        $this->assertArrayNotHasKey(Api::RATE_SHIPPING, $result, 'no shipping line, no shipping rate');
+    }
+
+    /**
+     * Shipping lines accumulate into one amount, so one rate describes them
+     * only when they all agree.
+     *
+     * @dataProvider shippingRateProvider
+     */
+    #[\PHPUnit\Framework\Attributes\DataProvider('shippingRateProvider')]
+    public function testApplyCartTaxGivesShippingARateOnlyWhenItsLinesAgree(array $taxes, ?float $expected)
+    {
+        $lines = [];
+        foreach ($taxes as $i => $tax) {
+            $lines[] = ['index' => $i, 'itemId' => 'shipping', 'tax' => $tax];
+        }
+
+        $result = $this->emptyResult();
+        $this->mapper()->applyCartTax($lines, [], $result);
+
+        $this->assertArrayHasKey(Api::RATE_SHIPPING, $result);
+        $this->assertSame($expected, $result[Api::RATE_SHIPPING]);
+    }
+
+    public static function shippingRateProvider(): array
+    {
+        return [
+            'one line' => [[['amount' => 0.58, 'rate' => 0.0725]], 0.0725],
+            'two agreeing lines' => [
+                [['amount' => 0.58, 'rate' => 0.0725], ['amount' => 0.29, 'rate' => 0.0725]],
+                0.0725,
+            ],
+            'two disagreeing lines' => [
+                [['amount' => 0.58, 'rate' => 0.0725], ['amount' => 0.30, 'rate' => 0.06]],
+                null,
+            ],
+            'a line without a rate' => [[['amount' => 0.58]], null],
+        ];
+    }
+
     public function testApplyCartTaxSkipsMalformedAndUnknownLines()
     {
         $result = $this->emptyResult();

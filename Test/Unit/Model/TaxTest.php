@@ -1738,4 +1738,234 @@ class TaxTest extends TestCase
             $this->messages($log, 'info')
         );
     }
+
+
+    // ─── DEV-7579: TaxCloud's per-line rate as the line's tax percent ────────
+
+    /**
+     * Expect one setTaxPercent value on the quote item and both tax details.
+     */
+    private function expectPercentEverywhere($quoteItem, $taxDetail, $baseTaxDetail, float $percent): void
+    {
+        $quoteItem->expects($this->once())->method('setTaxPercent')->with($this->identicalTo($percent));
+        $taxDetail->expects($this->once())->method('setTaxPercent')->with($this->identicalTo($percent));
+        $baseTaxDetail->expects($this->once())->method('setTaxPercent')->with($this->identicalTo($percent));
+    }
+
+    /**
+     * $42.87 at 7% is $3.00 after rounding, which divides back to 6.998%. The
+     * line must record TaxCloud's 7%, which Magento copies to the order item.
+     */
+    public function testCollectRecordsTaxCloudsRateAsTheLinePercent()
+    {
+        $this->configureTaxCloudEnabled();
+
+        $quoteItem = $this->createMockQuoteItem('item-1', qty: 1, price: 42.87);
+        $shippingAssignment = $this->createMock(ShippingAssignmentInterface::class);
+        $shippingAssignment->method('getItems')->willReturn([$quoteItem]);
+
+        [$taxDetail, $baseTaxDetail] = $this->createMockTaxDetails(42.87, 42.87);
+        $this->setupParentMethodMocks($this->createItemsByTypeForProduct('item-1', $taxDetail, $baseTaxDetail));
+        $this->tcapi->method('lookupTaxes')->willReturn([
+            Tax::ITEM_TYPE_PRODUCT => ['item-1' => 3.00],
+            Tax::ITEM_TYPE_SHIPPING => 0,
+            TaxCloudApi::RATE_PRODUCT => ['item-1' => 0.07],
+        ]);
+
+        $quoteItem->expects($this->once())->method('setTaxAmount')->with($this->equalTo(3.00));
+        $this->expectPercentEverywhere($quoteItem, $taxDetail, $baseTaxDetail, 7.0);
+
+        $this->tax->collect($this->createMockQuote(), $shippingAssignment, $this->zeroTotal());
+    }
+
+    /**
+     * A line the lookup gave no rate for (V1 SOAP, Magento's fallback rates,
+     * an older cache entry) keeps today's tax-over-row-total percent, even
+     * when another line in the same cart has a rate.
+     */
+    public function testCollectWorksThePercentOutFromTheAmountForALineWithoutARate()
+    {
+        $this->configureTaxCloudEnabled();
+
+        $withRate = $this->createMockQuoteItem('item-1', qty: 1, price: 42.87);
+        $withoutRate = $this->createMockQuoteItem('item-2', qty: 1, price: 42.87);
+        $shippingAssignment = $this->createMock(ShippingAssignmentInterface::class);
+        $shippingAssignment->method('getItems')->willReturn([$withRate, $withoutRate]);
+
+        [$detail1, $baseDetail1] = $this->createMockTaxDetails(42.87, 42.87);
+        [$detail2, $baseDetail2] = $this->createMockTaxDetails(42.87, 42.87);
+        $this->setupParentMethodMocks([
+            Tax::ITEM_TYPE_PRODUCT => [
+                'item-1' => [Tax::KEY_ITEM => $detail1, Tax::KEY_BASE_ITEM => $baseDetail1],
+                'item-2' => [Tax::KEY_ITEM => $detail2, Tax::KEY_BASE_ITEM => $baseDetail2],
+            ],
+        ]);
+        $this->tcapi->method('lookupTaxes')->willReturn([
+            Tax::ITEM_TYPE_PRODUCT => ['item-1' => 3.00, 'item-2' => 3.00],
+            Tax::ITEM_TYPE_SHIPPING => 0,
+            TaxCloudApi::RATE_PRODUCT => ['item-1' => 0.07],
+        ]);
+
+        $this->expectPercentEverywhere($withRate, $detail1, $baseDetail1, 7.0);
+        $this->expectPercentEverywhere($withoutRate, $detail2, $baseDetail2, 6.998);
+
+        $this->tax->collect($this->createMockQuote(), $shippingAssignment, $this->zeroTotal());
+    }
+
+    /**
+     * A product with tax class None is never taxed, so it records 0% whatever
+     * rate TaxCloud answered for its line.
+     */
+    public function testCollectRecordsZeroPercentForAnUntaxedLineWhateverTheRate()
+    {
+        $this->configureTaxCloudEnabled();
+
+        $quoteItem = $this->createMockQuoteItem('item-1', qty: 1, price: 50.00, taxClassId: '0');
+        $shippingAssignment = $this->createMock(ShippingAssignmentInterface::class);
+        $shippingAssignment->method('getItems')->willReturn([$quoteItem]);
+
+        [$taxDetail, $baseTaxDetail] = $this->createMockTaxDetails(50.00, 50.00);
+        $this->setupParentMethodMocks($this->createItemsByTypeForProduct('item-1', $taxDetail, $baseTaxDetail));
+        $this->tcapi->method('lookupTaxes')->willReturn([
+            Tax::ITEM_TYPE_PRODUCT => ['item-1' => 3.63],
+            Tax::ITEM_TYPE_SHIPPING => 0,
+            TaxCloudApi::RATE_PRODUCT => ['item-1' => 0.0725],
+        ]);
+
+        $this->expectPercentEverywhere($quoteItem, $taxDetail, $baseTaxDetail, 0.0);
+
+        $this->tax->collect($this->createMockQuote(), $shippingAssignment, $this->zeroTotal());
+    }
+
+    /**
+     * $7.99 shipping at 7.25% is $0.58, which divides back to 7.259%.
+     *
+     * @dataProvider shippingRateProvider
+     */
+    #[DataProvider('shippingRateProvider')]
+    public function testCollectRecordsTaxCloudsShippingRate(array $rates, float $expectedPercent)
+    {
+        $this->configureTaxCloudEnabled();
+
+        $quoteItem = $this->createMockQuoteItem('item-1', qty: 1, price: 50.00);
+        $shippingAssignment = $this->createMock(ShippingAssignmentInterface::class);
+        $shippingAssignment->method('getItems')->willReturn([$quoteItem]);
+
+        [$taxDetail, $baseTaxDetail] = $this->createMockTaxDetails(50.00, 50.00);
+        [$shippingDetail, $baseShippingDetail] = $this->createMockTaxDetails(7.99, 7.99);
+        $this->setupParentMethodMocks([
+            Tax::ITEM_TYPE_PRODUCT => [
+                'item-1' => [Tax::KEY_ITEM => $taxDetail, Tax::KEY_BASE_ITEM => $baseTaxDetail],
+            ],
+            Tax::ITEM_TYPE_SHIPPING => [
+                Tax::ITEM_CODE_SHIPPING => [
+                    Tax::KEY_ITEM => $shippingDetail,
+                    Tax::KEY_BASE_ITEM => $baseShippingDetail,
+                ],
+            ],
+        ]);
+        $this->tcapi->method('lookupTaxes')->willReturn(
+            [Tax::ITEM_TYPE_PRODUCT => ['item-1' => 3.63], Tax::ITEM_TYPE_SHIPPING => 0.58] + $rates
+        );
+
+        $shippingDetail->expects($this->once())->method('setTaxPercent')
+            ->with($this->identicalTo($expectedPercent));
+        $baseShippingDetail->expects($this->once())->method('setTaxPercent')
+            ->with($this->identicalTo($expectedPercent));
+
+        $this->tax->collect($this->createMockQuote(), $shippingAssignment, $this->zeroTotal());
+    }
+
+    public static function shippingRateProvider(): array
+    {
+        return [
+            'TaxCloud rate' => [[TaxCloudApi::RATE_SHIPPING => 0.0725], 7.25],
+            'shipping lines disagreed' => [[TaxCloudApi::RATE_SHIPPING => null], 7.259],
+            'no rate at all' => [[], 7.259],
+        ];
+    }
+
+    /**
+     * A dynamic bundle of two $10 selections. Returns [parent, child1, child2].
+     */
+    private function createTwoSelectionBundle()
+    {
+        $children = [];
+        $parent = $this->createMockCompositeQuoteItem(
+            'bundle-1',
+            1,
+            20.00,
+            20.00,
+            null,
+            function () use (&$children) {
+                return $children;
+            },
+            true
+        );
+        $children[] = $this->createMockCompositeQuoteItem('child-1', 1, 10.00, 10.00, $parent);
+        $children[] = $this->createMockCompositeQuoteItem('child-2', 1, 10.00, 10.00, $parent);
+
+        return [$parent, $children[0], $children[1]];
+    }
+
+    /**
+     * The bundle parent's tax is the sum of its selections'. It records their
+     * rate when they share one, and the worked-out percent when they do not.
+     *
+     * @dataProvider bundleRateProvider
+     */
+    #[DataProvider('bundleRateProvider')]
+    public function testBundleParentRecordsItsSelectionsSharedRate(
+        array $amounts,
+        array $rates,
+        float $expectedParentPercent
+    ) {
+        $this->configureTaxCloudEnabled();
+
+        [$parent, $child1, $child2] = $this->createTwoSelectionBundle();
+        $shippingAssignment = $this->createMock(ShippingAssignmentInterface::class);
+        $shippingAssignment->method('getItems')->willReturn([$parent, $child1, $child2]);
+
+        [$parentDetail, $parentBaseDetail] = $this->createMockTaxDetails(20.00, 20.00);
+        [$detail1, $baseDetail1] = $this->createMockTaxDetails(10.00, 10.00);
+        [$detail2, $baseDetail2] = $this->createMockTaxDetails(10.00, 10.00);
+        $this->setupParentMethodMocks([
+            Tax::ITEM_TYPE_PRODUCT => [
+                'bundle-1' => [Tax::KEY_ITEM => $parentDetail, Tax::KEY_BASE_ITEM => $parentBaseDetail],
+                'child-1' => [Tax::KEY_ITEM => $detail1, Tax::KEY_BASE_ITEM => $baseDetail1],
+                'child-2' => [Tax::KEY_ITEM => $detail2, Tax::KEY_BASE_ITEM => $baseDetail2],
+            ],
+        ]);
+        $this->tcapi->method('lookupTaxes')->willReturn([
+            Tax::ITEM_TYPE_PRODUCT => $amounts,
+            Tax::ITEM_TYPE_SHIPPING => 0,
+            TaxCloudApi::RATE_PRODUCT => $rates,
+        ]);
+
+        $this->expectPercentEverywhere($parent, $parentDetail, $parentBaseDetail, $expectedParentPercent);
+
+        $this->tax->collect($this->createMockQuote(), $shippingAssignment, $this->zeroTotal());
+    }
+
+    public static function bundleRateProvider(): array
+    {
+        return [
+            // 0.73 + 0.73 on $20 would divide back to 7.3%.
+            'selections share a rate' => [
+                ['child-1' => 0.73, 'child-2' => 0.73],
+                ['child-1' => 0.0725, 'child-2' => 0.0725],
+                7.25,
+            ],
+            'selections taxed at different rates' => [
+                ['child-1' => 0.73, 'child-2' => 0.60],
+                ['child-1' => 0.0725, 'child-2' => 0.06],
+                6.65,
+            ],
+            'a selection without a rate' => [
+                ['child-1' => 0.73, 'child-2' => 0.73],
+                ['child-1' => 0.0725],
+                7.3,
+            ],
+        ];
+    }
 }
