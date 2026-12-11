@@ -67,6 +67,7 @@ Magento does — remove the items and refund instead, if the order is invoiced.
 An order that is not reported to TaxCloud — because an
 [order processing rule](order-processing-rules.md) marks it *Calculate only* or
 *Skip TaxCloud*, or its store view has
-[Report orders to TaxCloud](settings.md#report-orders-to-taxcloud) set to *No* —
-is not reversed when it is cancelled either. Cancellations are between you and
+[Report orders to TaxCloud](settings.md#report-orders-to-taxcloud) set to *No*,
+or it was placed before TaxCloud was turned on for its store view — is not
+reversed when it is cancelled either. Cancellations are between you and
 whichever other system reports those sales.

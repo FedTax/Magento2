@@ -75,6 +75,12 @@ is never reported, whatever the trigger. Its order history says which rule
 decided it. Use these only when another system is reporting the same sales to
 TaxCloud.
 
+**The order was placed before TaxCloud was turned on.** An order placed while
+TaxCloud was off for its store view was taxed by Magento, not by TaxCloud. It is
+never reported, even if you turn TaxCloud on and then invoice or ship it. This
+also applies to the orders already in your store when you first install the
+extension. Report those sales the way you reported them before TaxCloud.
+
 **The order never reached the trigger.** An order set to capture on payment that
 is cancelled before invoicing is never reported. That is the point of the
 setting.

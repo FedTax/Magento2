@@ -48,6 +48,7 @@ class RefundTest extends TestCase
         $order->method('getData')->willReturnCallback(static function ($key) use ($orderData) {
             return $orderData[$key] ?? null;
         });
+        $order->method('getCreatedAt')->willReturn($orderData['created_at'] ?? null);
 
         $creditmemo = $this->createMock(\Magento\Sales\Model\Order\Creditmemo::class);
         $creditmemo->method('getOrder')->willReturn($order);
@@ -58,11 +59,15 @@ class RefundTest extends TestCase
      * A TaxcloudConfig whose store-2-scoped enabled and calculations_only
      * ("do not report") flags are $enabled / $calculationsOnly.
      */
-    private function buildConfig(string $enabled, string $calculationsOnly = '0'): TaxcloudConfig
-    {
+    private function buildConfig(
+        string $enabled,
+        string $calculationsOnly = '0',
+        ?string $outcomesRecordedSince = null
+    ): TaxcloudConfig {
         $scopeConfig = $this->createMock(\Magento\Framework\App\Config\ScopeConfigInterface::class);
         $scopeConfig->method('getValue')
             ->willReturnMap([
+                ['tax/taxcloud_internal/outcomes_recorded_since', 'default', null, $outcomesRecordedSince],
                 ['tax/taxcloud_settings/enabled', \Magento\Store\Model\ScopeInterface::SCOPE_STORE, self::ORDER_STORE_ID, $enabled],
                 ['tax/taxcloud_settings/logging', \Magento\Store\Model\ScopeInterface::SCOPE_STORE, self::ORDER_STORE_ID, '0'],
                 ['tax/taxcloud_settings/calculations_only', \Magento\Store\Model\ScopeInterface::SCOPE_STORE, self::ORDER_STORE_ID, $calculationsOnly],
@@ -174,6 +179,31 @@ class RefundTest extends TestCase
         // Named by the order: the credit memo has no number yet at this point.
         $this->assertStringContainsString(
             'Skipping returnOrder for order 100000077 (outcome: ' . $outcome . ', rule "Wholesale")',
+            implode("\n", $messages)
+        );
+    }
+
+    /**
+     * An order placed while TaxCloud was off for its store view was never
+     * filed, so its refund sends no return either — even on a reporting store.
+     */
+    public function testAnOrderPlacedBeforeGoLiveIsNotReturned()
+    {
+        $tcapi = $this->createMock(\Taxcloud\Magento2\Model\Api::class);
+        $tcapi->expects($this->never())->method('returnOrder');
+
+        $messages = [];
+        $logger = $this->createMock(\Taxcloud\Magento2\Logger\Logger::class);
+        $logger->method('info')->willReturnCallback(static function ($message) use (&$messages) {
+            $messages[] = $message;
+        });
+
+        $observer = $this->buildObserver($this->buildCreditmemo(['created_at' => '2026-12-12 08:30:00']));
+
+        (new Refund($this->buildConfig('1', '0', '2026-12-11 10:00:00'), $tcapi, $logger))->execute($observer);
+
+        $this->assertStringContainsString(
+            'Skipping returnOrder for order 100000077 (placed before TaxCloud was turned on for its store view)',
             implode("\n", $messages)
         );
     }

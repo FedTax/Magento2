@@ -31,6 +31,7 @@ use Taxcloud\Magento2\Api\Data\OrderRuleInterface;
 use Taxcloud\Magento2\Api\Data\OrderRuleInterfaceFactory;
 use Taxcloud\Magento2\Api\OrderRuleRepositoryInterface;
 use Taxcloud\Magento2\Model\Config\Source\CaptureTrigger;
+use Taxcloud\Magento2\Model\Config\TaxcloudConfig;
 use Taxcloud\Magento2\Test\Integration\IntegrationTestCase;
 
 /**
@@ -49,6 +50,12 @@ class OrderRulesTest extends IntegrationTestCase
     private const RATE_CODE = 'taxcloud-it-rules-ny-8-25';
     private const RULE_CODE = 'taxcloud-it-rules-native-rule';
     private const NY_REGION_ID = 43;
+
+    /** When the legacy-order test's installation began recording outcomes. */
+    private const OUTCOMES_RECORDED_SINCE = '2026-10-15 00:00:00';
+
+    /** When forgetOutcome() says an order was placed: before that. */
+    private const LEGACY_PLACED_AT = '2026-10-01 12:00:00';
 
     // New York, which no other suite taxes natively: Magento's in-memory rate
     // cache is keyed by region|postcode, so a state others cached "no rate"
@@ -189,6 +196,9 @@ class OrderRulesTest extends IntegrationTestCase
     {
         $soap = $this->soapClient();
         $this->setCaptureTrigger(CaptureTrigger::PAYMENT);
+        // Outcome recording began after the orders below were (backdated to
+        // be) placed, so they count as legacy rather than pre-go-live.
+        $this->setScopedConfig(TaxcloudConfig::XML_PATH_OUTCOMES_RECORDED_SINCE, self::OUTCOMES_RECORDED_SINCE);
         // A rule that would keep the order from TaxCloud — it must be ignored.
         $this->createRule('Would skip reporting', OrderRuleInterface::ACTION_CALCULATE_ONLY, []);
 
@@ -245,14 +255,20 @@ class OrderRulesTest extends IntegrationTestCase
     }
 
     /**
-     * Make an order look like one placed before the rules shipped.
+     * Make an order look like one placed before the rules shipped: no outcome,
+     * and placed before the outcome-recording cut-off the test sets.
      */
     private function forgetOutcome(Order $order): void
     {
         $resource = $this->get(\Magento\Sales\Model\ResourceModel\Order::class);
         $resource->getConnection()->update(
             $resource->getMainTable(),
-            ['taxcloud_outcome' => null, 'taxcloud_outcome_rule_id' => null, 'taxcloud_outcome_rule_name' => null],
+            [
+                'taxcloud_outcome' => null,
+                'taxcloud_outcome_rule_id' => null,
+                'taxcloud_outcome_rule_name' => null,
+                'created_at' => self::LEGACY_PLACED_AT,
+            ],
             ['entity_id = ?' => (int) $order->getId()]
         );
     }

@@ -55,10 +55,12 @@ class CompleteTest extends TestCase
     private function buildScopeConfig(
         $enabled,
         $captureTrigger,
-        $calculationsOnly = '0'
+        $calculationsOnly = '0',
+        ?string $outcomesRecordedSince = null
     ): \Taxcloud\Magento2\Model\Config\TaxcloudConfig {
         $scopeConfig = $this->createMock(ScopeConfigInterface::class);
         $scopeConfig->method('getValue')->willReturnMap([
+            ['tax/taxcloud_internal/outcomes_recorded_since', ScopeConfigInterface::SCOPE_TYPE_DEFAULT, null, $outcomesRecordedSince],
             ['tax/taxcloud_settings/enabled', \Magento\Store\Model\ScopeInterface::SCOPE_STORE, self::ORDER_STORE_ID, $enabled],
             ['tax/taxcloud_settings/logging', \Magento\Store\Model\ScopeInterface::SCOPE_STORE, self::ORDER_STORE_ID, '0'],
             ['tax/taxcloud_settings/capture_trigger', \Magento\Store\Model\ScopeInterface::SCOPE_STORE, self::ORDER_STORE_ID, $captureTrigger],
@@ -925,6 +927,96 @@ class CompleteTest extends TestCase
             $orderResource
         );
         $complete->execute($observer);
+    }
+
+    /**
+     * An order placed while TaxCloud was off for its store view (no stored
+     * outcome, placed after the installation began recording outcomes) is
+     * never captured when it is invoiced or shipped after TaxCloud is turned
+     * on — even on a store that reports by default. TaxCloud priced nothing
+     * for it; on v3 REST the capture would file Magento's tax as a live sale.
+     *
+     * @dataProvider fulfillmentTriggerProvider
+     */
+    #[DataProvider('fulfillmentTriggerProvider')]
+    public function testAnOrderPlacedBeforeGoLiveIsNotCapturedWhenFulfilled(string $trigger, string $eventName)
+    {
+        $order = $this->buildOrder(0, 0, ['created_at' => '2026-12-12 08:30:00']);
+        $order->method('getCreatedAt')->willReturn('2026-12-12 08:30:00');
+        $document = $this->createMock($eventName === 'sales_order_invoice_pay' ? Invoice::class : Shipment::class);
+        $document->method('getOrder')->willReturn($order);
+        $observer = $this->buildObserver(
+            $eventName,
+            [$eventName === 'sales_order_invoice_pay' ? 'invoice' : 'shipment' => $document]
+        );
+
+        $tcapi = $this->createMock(\Taxcloud\Magento2\Model\Api::class);
+        $tcapi->expects($this->never())->method('authorizeCapture');
+
+        $orderResource = $this->createMock(\Magento\Sales\Model\ResourceModel\Order::class);
+        $orderResource->expects($this->never())->method('saveAttribute');
+
+        $messages = [];
+        $logger = $this->createMock(\Taxcloud\Magento2\Logger\Logger::class);
+        $logger->method('info')->willReturnCallback(static function ($message) use (&$messages) {
+            $messages[] = $message;
+        });
+
+        $complete = new Complete(
+            $this->buildScopeConfig('1', $trigger, '0', '2026-12-11 10:00:00'),
+            $tcapi,
+            $logger,
+            $orderResource
+        );
+        $complete->execute($observer);
+
+        $this->assertStringContainsString(
+            'placed before TaxCloud was turned on for its store view',
+            implode("\n", $messages)
+        );
+    }
+
+    /**
+     * The same order placed before the cut-off is a legacy one, possibly
+     * placed with TaxCloud on before outcomes were recorded: it still
+     * captures on a reporting store. Pins the skip to the cut-off rather than
+     * to the missing outcome alone.
+     *
+     * @dataProvider fulfillmentTriggerProvider
+     */
+    #[DataProvider('fulfillmentTriggerProvider')]
+    public function testALegacyOrderPlacedBeforeTheCutoffIsStillCapturedWhenFulfilled(string $trigger, string $eventName)
+    {
+        $order = $this->buildOrder(0, 0, ['created_at' => '2026-12-10 08:30:00']);
+        $order->method('getCreatedAt')->willReturn('2026-12-10 08:30:00');
+        $document = $this->createMock($eventName === 'sales_order_invoice_pay' ? Invoice::class : Shipment::class);
+        $document->method('getOrder')->willReturn($order);
+        $observer = $this->buildObserver(
+            $eventName,
+            [$eventName === 'sales_order_invoice_pay' ? 'invoice' : 'shipment' => $document]
+        );
+
+        $tcapi = $this->createMock(\Taxcloud\Magento2\Model\Api::class);
+        $tcapi->expects($this->once())->method('authorizeCapture')->with($order);
+
+        $complete = new Complete(
+            $this->buildScopeConfig('1', $trigger, '0', '2026-12-11 10:00:00'),
+            $tcapi,
+            $this->createMock(\Taxcloud\Magento2\Logger\Logger::class),
+            $this->makeOrderResource()
+        );
+        $complete->execute($observer);
+    }
+
+    /**
+     * @return array
+     */
+    public static function fulfillmentTriggerProvider(): array
+    {
+        return [
+            'payment' => [CaptureTrigger::PAYMENT, 'sales_order_invoice_pay'],
+            'shipment' => [CaptureTrigger::SHIPMENT, 'sales_order_shipment_save_after'],
+        ];
     }
 
     /**

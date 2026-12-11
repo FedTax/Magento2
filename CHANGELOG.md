@@ -6,6 +6,13 @@ All notable changes to the TaxCloud Magento 2 extension are documented here.
 
 ### Fixed
 
+- **An order placed before TaxCloud went live could be reported when it was invoiced or shipped afterwards.**
+  - With **Capture in TaxCloud** set to *On payment* or *On shipment*, an order placed while TaxCloud was off for its store view was captured when it was invoiced or shipped after TaxCloud was turned on. On V3 REST that filed a sale TaxCloud never priced, with Magento's tax. Not observed on live stores.
+  - Every order placed with TaxCloud on has carried a processing outcome since 1.6.0, so an order without one placed after outcome recording began was placed with TaxCloud off. Such an order is now never captured or refunded in TaxCloud. The log reads `placed before TaxCloud was turned on for its store view`.
+  - A new data patch records when outcome recording began (`tax/taxcloud_internal/outcomes_recorded_since`, default scope, not an admin setting). On an installation that has reported orders before, it is the time of the upgrade: older orders without an outcome may have been placed with TaxCloud on before 1.6.0, and still follow the store view's **Report orders to TaxCloud** as before. On an installation that never reported an order, it is the epoch: no existing order is reported.
+  - Orders with a stored outcome are unchanged.
+  - Unit tests for the reporting policy (before, at and after the cut-off, no cut-off, the never-reported cut-off, outcome over cut-off), the capture observer on the payment and shipment triggers, the refund observer, and the data patch. The legacy-order integration test now backdates its orders before the cut-off.
+
 - **Order lines recorded a tax percent worked out from the rounded tax instead of TaxCloud's rate (V3 REST).**
   - TaxCloud answers each line with its tax and its combined rate. The extension kept only the tax and recorded the line's **Tax Percent** as tax ÷ row total, so a 7% line could show 6.998% and a 7.25% line 7.247%. A discounted line showed less still, 6.3% for a 7% line with 10% off, because the row total is the price before the discount. Merchants syncing orders into an ERP got many near-duplicate rates.
   - On V3 REST, quote and order items now record TaxCloud's rate, to four decimals of a percent, and shipping's tax details record TaxCloud's shipping rate. The order filed with TaxCloud carries the same rate on each item line.

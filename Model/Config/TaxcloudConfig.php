@@ -156,6 +156,13 @@ class TaxcloudConfig
      * Canadian tax calculation. Off by default; REST only.
      */
     public const XML_PATH_CANADA_TAX_ENABLED = 'tax/taxcloud_settings/canada_tax_enabled';
+
+    /**
+     * When this installation began storing a processing outcome on every
+     * order placed with TaxCloud on (UTC, Y-m-d H:i:s). Written once by the
+     * RecordOutcomeRecordingCutoff data patch; not an admin setting.
+     */
+    public const XML_PATH_OUTCOMES_RECORDED_SINCE = 'tax/taxcloud_internal/outcomes_recorded_since';
     /**#@-*/
 
     /**
@@ -335,6 +342,27 @@ class TaxcloudConfig
             ScopeInterface::SCOPE_STORE,
             $store
         );
+    }
+
+    /**
+     * When this installation began storing a processing outcome on every
+     * order placed with TaxCloud on, or null when that was never recorded.
+     *
+     * Read at default scope on purpose: it describes the installation, not a
+     * store view's configuration, and has exactly one value. An order without
+     * an outcome placed before it may predate outcome recording; one placed
+     * after it was placed while TaxCloud was off for its store view. See
+     * \Taxcloud\Magento2\Model\OrderRule\ReportingPolicy.
+     *
+     * @return string|null UTC datetime (Y-m-d H:i:s)
+     */
+    public function getOutcomesRecordedSince(): ?string
+    {
+        $value = $this->scopeConfig->getValue(
+            self::XML_PATH_OUTCOMES_RECORDED_SINCE,
+            ScopeConfigInterface::SCOPE_TYPE_DEFAULT
+        );
+        return $value !== null && $value !== '' ? (string) $value : null;
     }
 
     /**
