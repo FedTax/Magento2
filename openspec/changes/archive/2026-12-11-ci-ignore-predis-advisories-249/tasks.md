@@ -11,7 +11,7 @@
 
 ## 3. Verification
 
-- [ ] 3.1 Re-run the CI workflow (`workflow_dispatch` on `1.6.4`, full matrix); verify the 2.4.9 rows get past *Install Magento codebase*.
+- [x] 3.1 Re-run the CI workflow (`workflow_dispatch` on `1.6.4`, full matrix); verify the 2.4.9 rows get past *Install Magento codebase*. (Run 48759408074: all 18 jobs passed, including every 2.4.9 row on both editions.)
 
 ## Workflow follow-up
 
