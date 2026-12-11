@@ -177,19 +177,23 @@ else
             .
     fi
 
-    # Composer 2.9+ blocks advisory-affected packages by default, and two
-    # dependencies of older Magento lines have no unaffected release:
+    # Composer 2.9+ blocks advisory-affected packages by default, and some
+    # Magento dependencies have no unaffected release in the range a line
+    # requires:
     # - 2.4.7 requires league/flysystem ^2.4, and every 2.x release is covered
     #   by PKSA-w9tt-7782-78jx (CVE-2026-102601, low).
     # - 2.4.7 and 2.4.8 require web-token/jwt-framework 3.x (^3.1 / ^3.4), and
     #   every 3.x release is covered by PKSA-nw7t-jkd4-nbqj and
     #   PKSA-v91r-5yvq-6fb3 (fixed in 4.x only). With those two ignored, 3.4.13
     #   resolves, which is clear of every other jwt-framework advisory.
+    # - 2.4.9 requires predis/predis ^2.0, and every 2.x release is covered by
+    #   PKSA-f9j7-4qg7-xnh7 and PKSA-b567-hr8h-6y87. With those two ignored,
+    #   2.4.1 resolves; predis's other advisories affect 3.x only.
     # Without these exceptions those versions cannot resolve at all. They apply
     # in this throwaway test install only; every other advisory, on every
     # version, still blocks. Remove each once Adobe ships a patch of that
-    # Magento line on flysystem 3 / jwt-framework 4, or when the line leaves
-    # the matrix. Mirrored in the unit job of .github/workflows/test.yml.
+    # Magento line on an unaffected release, or when the line leaves the
+    # matrix. Mirrored in the unit and PHPStan jobs of .github/workflows/test.yml.
     case "$VERSION" in
         2.4.7*)
             ADVISORY_IGNORE='["PKSA-w9tt-7782-78jx","PKSA-nw7t-jkd4-nbqj","PKSA-v91r-5yvq-6fb3"]'
@@ -198,6 +202,10 @@ else
         2.4.8*)
             ADVISORY_IGNORE='["PKSA-nw7t-jkd4-nbqj","PKSA-v91r-5yvq-6fb3"]'
             ADVISORY_NOTE='web-token/jwt-framework 3.x'
+            ;;
+        2.4.9*)
+            ADVISORY_IGNORE='["PKSA-f9j7-4qg7-xnh7","PKSA-b567-hr8h-6y87"]'
+            ADVISORY_NOTE='predis/predis 2.x'
             ;;
         *)
             ADVISORY_IGNORE=''

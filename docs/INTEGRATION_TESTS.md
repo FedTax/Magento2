@@ -40,12 +40,13 @@ That's it. On the first run, the install script will:
 
 1. Bring up the integration stack via `docker-compose.yml`.
 2. `composer create-project magento/project-community-edition=<version>` into
-   a sibling directory (`../magento-community-<version>` by default). For
-   2.4.7 and 2.4.8, the install ignores the security advisories that cover
-   every release of a dependency those lines require, which Composer 2.9+
-   would otherwise refuse to install: `PKSA-w9tt-7782-78jx` for
-   `league/flysystem` 2.x (2.4.7 only), and `PKSA-nw7t-jkd4-nbqj` and
-   `PKSA-v91r-5yvq-6fb3` for `web-token/jwt-framework` 3.x (2.4.7 and 2.4.8).
+   a sibling directory (`../magento-community-<version>` by default). The
+   install ignores the security advisories that cover every release of a
+   dependency a Magento line requires, which Composer 2.9+ would otherwise
+   refuse to install: `PKSA-w9tt-7782-78jx` for `league/flysystem` 2.x (2.4.7
+   only), `PKSA-nw7t-jkd4-nbqj` and `PKSA-v91r-5yvq-6fb3` for
+   `web-token/jwt-framework` 3.x (2.4.7 and 2.4.8), and `PKSA-f9j7-4qg7-xnh7`
+   and `PKSA-b567-hr8h-6y87` for `predis/predis` 2.x (2.4.9 only).
    Every other advisory still stops the install. An install that stopped
    part-way is resumed on the next run.
 3. Symlink this module into the install's `app/code/Taxcloud/Magento2`.
