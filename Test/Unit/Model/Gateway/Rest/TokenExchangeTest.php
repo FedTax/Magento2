@@ -31,7 +31,7 @@ class TokenExchangeTest extends TestCase
     use BuildsUserAgent;
 
     private const API_ID = 'legacy-login';
-    private const API_KEY = 'fb3e8a3a-057b-4628-a743-c89b4e37dfa8';
+    private const API_KEY = '00000000-0000-0000-0000-000000000000';
 
     /**
      * @var FinalStatusCurl&\PHPUnit\Framework\MockObject\MockObject
